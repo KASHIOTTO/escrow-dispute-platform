@@ -11,3 +11,8 @@ contracts/cache/
 # System / OS
 .DS_Store
 Thumbs.db
+
+# Environmental variables and secrets
+.env
+.env.*
+!.env.example
