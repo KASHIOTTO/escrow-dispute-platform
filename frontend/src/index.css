@@ -1,0 +1,65 @@
+:root {
+  --bg: #f6f7f9;
+  --surface: #ffffff;
+  --text: #1c2430;
+  --muted: #5d6b7a;
+  --border: #d9dee5;
+  --accent: #2f5bd3;
+  --accent-text: #ffffff;
+  --error: #b42318;
+  --success: #067647;
+  color-scheme: light dark;
+  font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #12161c;
+    --surface: #1b2129;
+    --text: #e6eaf0;
+    --muted: #9aa6b2;
+    --border: #2e3742;
+    --accent: #7c9cff;
+    --accent-text: #0d1117;
+    --error: #ff8a80;
+    --success: #6fd3a0;
+  }
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); }
+code { font-size: 0.85em; word-break: break-all; }
+
+.app { max-width: 1200px; margin: 0 auto; padding: 24px 16px 48px; }
+.app__header { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 16px; align-items: center; }
+.app__header h1 { margin: 0; font-size: 1.5rem; }
+.wallet { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+
+.panels { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); margin-top: 24px; }
+.panel { min-width: 0; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 16px 20px; }
+.panel h2 { font-size: 1.1rem; margin: 0 0 12px; }
+.panel h3 { font-size: 0.95rem; margin: 8px 0; }
+
+.form { display: flex; flex-direction: column; gap: 8px; margin-bottom: 16px; }
+label { display: flex; flex-direction: column; gap: 4px; font-size: 0.9rem; color: var(--muted); }
+input, textarea {
+  font: inherit; color: var(--text); background: var(--bg);
+  border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px;
+}
+button {
+  font: inherit; cursor: pointer; border: 0; border-radius: 8px; padding: 9px 14px;
+  background: var(--accent); color: var(--accent-text); font-weight: 600;
+}
+button.secondary { background: transparent; color: var(--text); border: 1px solid var(--border); }
+.form button.secondary { align-self: flex-start; }
+button:disabled { opacity: 0.5; cursor: not-allowed; }
+
+.status { margin: 4px 0; font-size: 0.9rem; }
+.status--error { color: var(--error); }
+.status--success { color: var(--success); }
+.field-error { color: var(--error); font-size: 0.8rem; }
+.muted { color: var(--muted); font-size: 0.85rem; }
+.result { border-top: 1px solid var(--border); padding-top: 12px; }
+.details { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 12px; font-size: 0.9rem; }
+.details dt { color: var(--muted); }
+.details dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
