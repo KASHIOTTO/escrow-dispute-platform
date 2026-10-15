@@ -4,14 +4,14 @@ pragma solidity ^0.8.24;
 import "./interfaces/IArbitrator.sol";
 
 contract MilestoneEscrow is IArbitrable {
-    enum MilestoneState { 
-        Initialized, 
-        Deposited, 
-        Submitted, 
-        Approved, 
-        Disputed, 
-        Resolved, 
-        Refunded 
+    enum MilestoneState {
+        Initialized,
+        Deposited,
+        Submitted,
+        Approved,
+        Disputed,
+        Resolved,
+        Refunded
     }
 
     struct Milestone {
@@ -71,7 +71,7 @@ contract MilestoneEscrow is IArbitrable {
 
     function fundMilestone(uint256 _agreementId, uint256 _milestoneId, uint256 _deadline) external payable {
         ContractAgreement storage ag = agreements[_agreementId];
-        
+
         require(msg.sender == ag.client, "Only client can deposit");
 
         Milestone storage m = ag.milestones[_milestoneId];
@@ -100,7 +100,7 @@ contract MilestoneEscrow is IArbitrable {
         require(m.state == MilestoneState.Deposited, "Milestone not in Deposited state");
         require(_ipfsHash != bytes32(0), "Empty IPFS hash");
 
-        m.submissionIpfsHash = _ipfsHash; 
+        m.submissionIpfsHash = _ipfsHash;
 
         m.state = MilestoneState.Submitted;
 
