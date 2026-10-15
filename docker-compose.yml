@@ -1,23 +1,113 @@
-version: '3.8'
-
 services:
-  postgres:
-    image: postgres:15-alpine
-    container_name: escrow_postgres
+  db:
+    image: postgres:15
     environment:
-      POSTGRES_USER: escrow_user
-      POSTGRES_PASSWORD: escrow_password
-      POSTGRES_DB: escrow_db
+      POSTGRES_USER: ${DB_USER:-escrow_user}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-escrow_pass}
+      POSTGRES_DB: ${DB_NAME:-escrow_db}
     ports:
       - "5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
+      # Runs once, on first boot of an empty volume (docker compose down -v to re-run).
+      - ./backend/app/db/schema.sql:/docker-entrypoint-initdb.d/001_schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-escrow_user} -d ${DB_NAME:-escrow_db}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
 
   redis:
     image: redis:7-alpine
-    container_name: escrow_redis
     ports:
       - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  anvil:
+    image: ghcr.io/foundry-rs/foundry:latest
+    # Starts Anvil, then compiles and deploys contracts/src/MilestoneEscrow.sol on every boot.
+    entrypoint: ["/bin/sh", "/contracts/script/anvil-entrypoint.sh"]
+    environment:
+      CONTRACTS_DIR: /contracts
+      ANVIL_CHAIN_ID: 31337
+      ESCROW_CONTRACT_ADDRESS: ${ESCROW_CONTRACT_ADDRESS:-0x5FbDB2315678afecb367f032d93F642f64180aa3}
+    volumes:
+      - ./contracts:/contracts:ro
+    ports:
+      - "8545:8545"
+    healthcheck:
+      # Healthy only once MilestoneEscrow bytecode exists at the expected address.
+      test: ["CMD-SHELL", "code=$$(cast code $${ESCROW_CONTRACT_ADDRESS} --rpc-url http://127.0.0.1:8545) && [ \"$$code\" != \"0x\" ]"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 30s
+
+  backend:
+    build: ./backend
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./backend/app:/app/app
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${DB_USER:-escrow_user}:${DB_PASSWORD:-escrow_pass}@db:5432/${DB_NAME:-escrow_db}
+      REDIS_URL: redis://redis:6379/0
+      PINATA_API_KEY: ${PINATA_API_KEY:-}
+      PINATA_SECRET_API_KEY: ${PINATA_SECRET_API_KEY:-}
+      PINATA_JWT: ${PINATA_JWT:-}
+      IPFS_MOCK: ${IPFS_MOCK:-false}
+      MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-26214400}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
+
+  indexer:
+    build: ./backend
+    command: python -m app.indexer.worker
+    restart: unless-stopped
+    depends_on:
+      anvil:
+        condition: service_healthy
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      RPC_URL: http://anvil:8545
+      ESCROW_CONTRACT_ADDRESS: ${ESCROW_CONTRACT_ADDRESS:-0x5FbDB2315678afecb367f032d93F642f64180aa3}
+      DATABASE_URL: postgresql+asyncpg://${DB_USER:-escrow_user}:${DB_PASSWORD:-escrow_pass}@db:5432/${DB_NAME:-escrow_db}
+      REDIS_URL: redis://redis:6379/0
+      INDEXER_START_BLOCK: ${INDEXER_START_BLOCK:-0}
+      INDEXER_CONFIRMATIONS: ${INDEXER_CONFIRMATIONS:-0}
+      INDEXER_POLL_INTERVAL_SECONDS: ${INDEXER_POLL_INTERVAL_SECONDS:-2}
+
+  frontend:
+    build: ./frontend
+    ports:
+      - "5173:5173"
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+    depends_on:
+      - backend
+      - anvil
+    environment:
+      # Read by the browser on the host machine, so these are host URLs, not compose service names.
+      VITE_API_URL: ${VITE_API_URL:-http://localhost:8000}
+      VITE_CHAIN: ${VITE_CHAIN:-anvil}
+      VITE_RPC_URL_ANVIL: ${VITE_RPC_URL_ANVIL:-http://localhost:8545}
+      VITE_RPC_URL_ARBITRUM_SEPOLIA: ${VITE_RPC_URL_ARBITRUM_SEPOLIA:-https://sepolia-rollup.arbitrum.io/rpc}
+      VITE_CONTRACT_ADDRESS: ${VITE_CONTRACT_ADDRESS:-0x5FbDB2315678afecb367f032d93F642f64180aa3}
+      VITE_ARBITRATOR_ADDRESS: ${VITE_ARBITRATOR_ADDRESS:-}
+      VITE_IPFS_GATEWAY_URL: ${VITE_IPFS_GATEWAY_URL:-https://gateway.pinata.cloud}
 
 volumes:
   pgdata:
