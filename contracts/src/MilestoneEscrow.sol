@@ -2,8 +2,9 @@
 pragma solidity ^0.8.24;
 
 import "./interfaces/IArbitrator.sol";
+import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 
-contract MilestoneEscrow is IArbitrable {
+contract MilestoneEscrow is IArbitrable, ReentrancyGuard {
     enum MilestoneState {
         Initialized,
         Deposited,
@@ -107,7 +108,7 @@ contract MilestoneEscrow is IArbitrable {
         emit MilestoneSubmitted(_agreementId, _milestoneId, _ipfsHash);
     }
 
-    function approveMilestone(uint256 _agreementId, uint256 _milestoneId) external {
+    function approveMilestone(uint256 _agreementId, uint256 _milestoneId) external nonReentrant {
         ContractAgreement storage ag = agreements[_agreementId];
         require(msg.sender == ag.client, "Only client can approve");
 
@@ -123,7 +124,7 @@ contract MilestoneEscrow is IArbitrable {
         require(success, "ETH payout to contractor failed");
     }
 
-    function refundMilestone(uint256 _agreementId, uint256 _milestoneId) external {
+    function refundMilestone(uint256 _agreementId, uint256 _milestoneId) external nonReentrant {
         ContractAgreement storage ag = agreements[_agreementId];
         Milestone storage m = ag.milestones[_milestoneId];
 
