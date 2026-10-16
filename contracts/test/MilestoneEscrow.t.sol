@@ -3,7 +3,68 @@ pragma solidity ^0.8.24;
 
 import "forge-std/Test.sol";
 import "../src/MilestoneEscrow.sol";
+import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 
+// Contract for trying to call back into the escrow while it is being paid, reentrant test
+contract ReentrantContractor {
+    MilestoneEscrow public immutable escrow;
+    uint256 public agId;
+    uint256 public mId;
+    uint256 public reentryAttempts;
+    bytes public reentryError;
+
+    constructor(MilestoneEscrow _escrow) {
+        escrow = _escrow;
+    }
+
+    function setTarget(uint256 _agId, uint256 _mId) external {
+        agId = _agId;
+        mId = _mId;
+    }
+
+    function submit(bytes32 ipfsHash) external {
+        escrow.submitMilestone(agId, mId, ipfsHash);
+    }
+
+    receive() external payable {
+        reentryAttempts++;
+        // Re-enter during the payout
+        try escrow.refundMilestone(agId, mId) {} catch (bytes memory err) {
+            reentryError = err;
+        }
+    }
+}
+
+// Client contract trying to call back into the escrow while refunding, reentrant test
+contract ReentrantClient {
+    MilestoneEscrow public immutable escrow;
+    uint256 public agId;
+    uint256 public mId;
+    uint256 public reentryAttempts;
+    bytes public reentryError;
+
+    constructor( MilestoneEscrow _escrow) {
+        escrow = _escrow;
+    }
+
+    function create(address payable contractor, address arbitrator) external {
+        agId = escrow.createAgreement(contractor, arbitrator, "");
+    }
+
+    function fund(uint256 _mId, uint256 deadline) external payable {
+        mId = _mId;
+        escrow.fundMilestone{value: msg.value}(agId, _mId, deadline);
+    }
+
+    receive() external payable {
+        reentryAttempts++;
+        try escrow.approveMilestone(agId, mId) {} catch (bytes memory err) {
+            reentryError = err;
+        }
+    }
+}
+
+// Tests 
 contract MilestoneEscrowTest is Test {
     MilestoneEscrow escrow;
     address payable client = payable(address(0x1));
@@ -122,4 +183,52 @@ contract MilestoneEscrowTest is Test {
 
         assertEq(contractor.balance - contractorBalancePre, depositAmount);
     }
+
+    function _reentrancyError() internal pure returns (bytes memory) {
+        return abi.encodeWithSelector(ReentrancyGuard.ReentrancyGuardReentrantCall.selector);
+    }
+
+    // Contractor contract reenters refundMilestone while approveMilestone is processing
+    function test_ApproveMilestoneReentrant() public {
+        ReentrantContractor attacker = new ReentrantContractor(escrow);
+
+        vm.prank(client);
+        uint256 agId = escrow.createAgreement(payable(address(attacker)), arbitrator, "");
+        vm.prank(client);
+        escrow.fundMilestone{value: 1 ether}(agId, 1, block.timestamp + 7 days);
+
+        attacker.setTarget(agId, 1);
+        attacker.submit(keccak256("work"));
+
+        uint256 clientBefore = client.balance;
+        vm.prank(client);
+        escrow.approveMilestone(agId, 1);
+
+        // Helper check
+        assertEq(attacker.reentryAttempts(), 1, "attack ran");
+        assertEq(attacker.reentryError(), _reentrancyError(), "inner call fail");
+        assertEq(address(attacker).balance, 1 ether, "contractor paid once");
+    }
+
+    // Client contract reenters approvemilestone while refundMilstone is processing
+    function test_RefundMilestoneReentrant() public {
+        ReentrantClient attacker = new ReentrantClient(escrow);
+
+        attacker.create(contractor, arbitrator);
+        attacker.fund{value: 1 ether}(1, block.timestamp + 7 days);
+
+        uint256 agId = attacker.agId();
+
+        // Contractor cancels 
+        vm.prank(contractor);
+        escrow.refundMilestone(agId, 1);
+
+        // Check
+        assertEq(attacker.reentryAttempts(), 1, "attack ran");
+        assertEq(attacker.reentryError(), _reentrancyError(), "inner call fail");
+        assertEq(address(attacker).balance, 1 ether, "client refunded once");
+
+    }
+
+
 }
