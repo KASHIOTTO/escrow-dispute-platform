@@ -2,15 +2,28 @@
 __pycache__/
 *.pyc
 venv/
-.env
+.venv/
+.pytest_cache/
+
+# Node / frontend / e2e
+node_modules/
+frontend/dist/
+e2e/test-results/
+e2e/playwright-report/
+e2e/blob-report/
 
 # Foundry
 contracts/out/
 contracts/cache/
+contracts/broadcast/
+# stray artifacts from running forge at the repo root
+/out/
+/cache/
 
 # System / OS
 .DS_Store
 Thumbs.db
+
 
 # Environmental variables and secrets
 .env

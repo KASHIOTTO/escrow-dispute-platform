@@ -2,16 +2,17 @@
 pragma solidity ^0.8.24;
 
 import "./interfaces/IArbitrator.sol";
+import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 
-contract MilestoneEscrow is IArbitrable {
-    enum MilestoneState { 
-        Initialized, 
-        Deposited, 
-        Submitted, 
-        Approved, 
-        Disputed, 
-        Resolved, 
-        Refunded 
+contract MilestoneEscrow is IArbitrable, ReentrancyGuard {
+    enum MilestoneState {
+        Initialized,
+        Deposited,
+        Submitted,
+        Approved,
+        Disputed,
+        Resolved,
+        Refunded
     }
 
     struct Milestone {
@@ -36,6 +37,17 @@ contract MilestoneEscrow is IArbitrable {
     mapping(uint256 => ContractAgreement) public agreements;
     uint256 public agreementCount;
 
+    event AgreementCreated(
+        uint256 indexed agreementId,
+        address indexed client,
+        address indexed contractor,
+        address arbitrator
+    );
+    event MilestoneFunded(uint256 indexed agreementId, uint256 indexed milestoneId, uint256 amount, uint256 deadline);
+    // Spec §Smart Contract Component Specifications — consumed by backend/app/indexer/worker.py
+    event MilestoneSubmitted(uint256 indexed agreementId, uint256 indexed milestoneId, bytes32 ipfsHash);
+    event MilestoneApproved(uint256 indexed agreementId, uint256 indexed milestoneId, uint256 amount);
+    event MilestoneRefunded(uint256 indexed agreementId, uint256 indexed milestoneId, uint256 amount);
     event DisputeRaised(uint256 indexed agreementId, uint256 indexed milestoneId, uint256 disputeId);
     event RulingExecuted(uint256 indexed agreementId, uint256 indexed milestoneId, uint256 ruling);
 
@@ -44,29 +56,40 @@ contract MilestoneEscrow is IArbitrable {
         address _arbitrator,
         bytes memory _extraData
     ) external returns (uint256) {
+        require(_contractor != address(0), "Invalid contractor");
+        require(_contractor != msg.sender, "Client cannot be contractor");
+
         agreementCount++;
         ContractAgreement storage ag = agreements[agreementCount];
         ag.client = payable(msg.sender);
         ag.contractor = _contractor;
         ag.arbitrator = IArbitrator(_arbitrator);
         ag.arbitratorExtraData = _extraData;
+
+        emit AgreementCreated(agreementCount, msg.sender, _contractor, _arbitrator);
         return agreementCount;
     }
 
-    function depositMilestone(uint256 _agreementId, uint256 _milestoneId, uint256 _deadline) external payable {
+    function fundMilestone(uint256 _agreementId, uint256 _milestoneId, uint256 _deadline) external payable {
         ContractAgreement storage ag = agreements[_agreementId];
-        
+
         require(msg.sender == ag.client, "Only client can deposit");
 
         Milestone storage m = ag.milestones[_milestoneId];
 
         require(m.state == MilestoneState.Initialized, "Milestone already active");
         require(msg.value > 0, "Deposit must be greater than 0");
+        require(_deadline > block.timestamp, "Deadline must be in the future");
 
         m.amount = msg.value;
         m.deadline = _deadline;
 
         m.state = MilestoneState.Deposited;
+        if (_milestoneId > ag.milestoneCount) {
+            ag.milestoneCount = _milestoneId;
+        }
+
+        emit MilestoneFunded(_agreementId, _milestoneId, msg.value, _deadline);
     }
 
     function submitMilestone(uint256 _agreementId, uint256 _milestoneId, bytes32 _ipfsHash) external {
@@ -76,13 +99,16 @@ contract MilestoneEscrow is IArbitrable {
 
         Milestone storage m = ag.milestones[_milestoneId];
         require(m.state == MilestoneState.Deposited, "Milestone not in Deposited state");
+        require(_ipfsHash != bytes32(0), "Empty IPFS hash");
 
-        m.submissionIpfsHash = _ipfsHash; 
+        m.submissionIpfsHash = _ipfsHash;
 
         m.state = MilestoneState.Submitted;
+
+        emit MilestoneSubmitted(_agreementId, _milestoneId, _ipfsHash);
     }
 
-    function approveMilestone(uint256 _agreementId, uint256 _milestoneId) external {
+    function approveMilestone(uint256 _agreementId, uint256 _milestoneId) external nonReentrant {
         ContractAgreement storage ag = agreements[_agreementId];
         require(msg.sender == ag.client, "Only client can approve");
 
@@ -92,11 +118,13 @@ contract MilestoneEscrow is IArbitrable {
         m.state = MilestoneState.Approved;
         uint256 payoutAmount = m.amount;
 
+        emit MilestoneApproved(_agreementId, _milestoneId, payoutAmount);
+
         (bool success, ) = ag.contractor.call{value: payoutAmount}("");
         require(success, "ETH payout to contractor failed");
     }
 
-    function refundMilestone(uint256 _agreementId, uint256 _milestoneId) external {
+    function refundMilestone(uint256 _agreementId, uint256 _milestoneId) external nonReentrant {
         ContractAgreement storage ag = agreements[_agreementId];
         Milestone storage m = ag.milestones[_milestoneId];
 
@@ -109,8 +137,26 @@ contract MilestoneEscrow is IArbitrable {
         m.state = MilestoneState.Refunded;
         uint256 refundAmount = m.amount;
 
+        emit MilestoneRefunded(_agreementId, _milestoneId, refundAmount);
+
         (bool success, ) = ag.client.call{value: refundAmount}("");
         require(success, "ETH refund to client failed");
+    }
+
+    /// @notice Read a milestone (the public `agreements` getter cannot return the nested mapping).
+    function getMilestone(uint256 _agreementId, uint256 _milestoneId)
+        external
+        view
+        returns (
+            uint256 amount,
+            uint256 deadline,
+            MilestoneState state,
+            bytes32 submissionIpfsHash,
+            uint256 disputeId
+        )
+    {
+        Milestone storage m = agreements[_agreementId].milestones[_milestoneId];
+        return (m.amount, m.deadline, m.state, m.submissionIpfsHash, m.disputeId);
     }
 
     function rule(uint256 _disputeID, uint256 _ruling) external override {
