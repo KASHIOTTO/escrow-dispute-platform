@@ -92,4 +92,4 @@ async def test_models_create_the_same_database_schema_as_schema_sql(pg_schema):
     assert from_orm["columns"] == from_sql["columns"]
     assert from_orm["constraints"] == from_sql["constraints"]
     assert from_orm["indexes"] == from_sql["indexes"]
-    assert len(from_sql["columns"]) == 42
+    assert len(from_sql["columns"]) == 43

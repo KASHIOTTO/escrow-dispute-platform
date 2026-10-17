@@ -13,13 +13,15 @@ CREATE INDEX IF NOT EXISTS idx_users_wallet ON users(wallet_address);
 
 CREATE TABLE IF NOT EXISTS agreements (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    onchain_agreement_id NUMERIC(78, 0) UNIQUE,
+    chain_id BIGINT NOT NULL,
+    onchain_agreement_id NUMERIC(78, 0),
     client_id UUID NOT NULL REFERENCES users(id),
     contractor_id UUID NOT NULL REFERENCES users(id),
     title VARCHAR(255) NOT NULL,
     terms_ipfs_hash VARCHAR(68) NOT NULL,
     status VARCHAR(30) NOT NULL DEFAULT 'CREATED',
-    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT unique_chain_agreement UNIQUE (chain_id, onchain_agreement_id)
 );
 
 CREATE TABLE IF NOT EXISTS milestones (

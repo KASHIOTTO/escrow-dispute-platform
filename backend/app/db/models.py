@@ -1,5 +1,6 @@
 """SQLAlchemy models. Must stay 1:1 with backend/app/db/schema.sql (see tests/test_models.py)."""
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     Column,
     DateTime,
@@ -34,9 +35,11 @@ class User(Base):
 
 class Agreement(Base):
     __tablename__ = 'agreements'
+    __table_args__ = (UniqueConstraint('chain_id', 'onchain_agreement_id', name='unique_chain_agreement'),)
 
     id = Column(UUID(as_uuid=True), **_UUID_PK)
-    onchain_agreement_id = Column(Numeric(78, 0), unique=True)
+    chain_id = Column(BigInteger, nullable=False)
+    onchain_agreement_id = Column(Numeric(78, 0))
     client_id = Column(UUID(as_uuid=True), ForeignKey('users.id'), nullable=False)
     contractor_id = Column(UUID(as_uuid=True), ForeignKey('users.id'), nullable=False)
     title = Column(String(255), nullable=False)

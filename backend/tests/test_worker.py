@@ -215,7 +215,7 @@ async def test_indexer_reuses_existing_agreement_rows(indexer_env):
         contractor = User(wallet_address=CONTRACTOR)
         session.add_all([client, contractor])
         await session.flush()
-        session.add(Agreement(id=existing_id, onchain_agreement_id=5, client_id=client.id,
+        session.add(Agreement(id=existing_id, chain_id=31337, onchain_agreement_id=5, client_id=client.id,
                               contractor_id=contractor.id, title="Website rebuild", terms_ipfs_hash=SAMPLE_CID))
     chain.submit(block=2, agreement_id=5, milestone_id=1, digest=b"\x22" * 32)
 
@@ -260,3 +260,24 @@ async def test_indexer_does_not_advance_cursor_when_sync_fails(indexer_env):
     chain.failing_agreements = set()
     assert await build(cursor=cursor).poll_once() == 2
     assert await cursor.get() == 4
+
+
+@requires_db
+async def test_same_onchain_id_is_allowed_on_different_chains(indexer_env):
+    _, sessions, _ = indexer_env
+    async with sessions() as session, session.begin():
+        client = User(wallet_address=CLIENT)
+        contractor = User(wallet_address=CONTRACTOR)
+        session.add_all([client, contractor])
+        await session.flush()
+        common = dict(onchain_agreement_id=1, client_id=client.id, contractor_id=contractor.id,
+                      title="t", terms_ipfs_hash=SAMPLE_CID)
+        session.add_all([Agreement(chain_id=31337, **common),
+                         Agreement(chain_id=421614, **common)])  # same on-chain id, other chain: allowed
+
+    assert await _count(sessions, Agreement) == 2
+
+    async with sessions() as session:
+        session.add(Agreement(chain_id=31337, **common))  # same (chain, id) pair again: rejected
+        with pytest.raises(Exception, match="unique_chain_agreement"):
+            await session.commit()

@@ -224,6 +224,7 @@ class MilestoneSubmittedIndexer:
 
         agreement_stmt = insert(Agreement).values(
             id=agreement_uuid(chain_id, self.address, agreement_onchain_id),
+            chain_id=chain_id,
             onchain_agreement_id=agreement_onchain_id,
             client_id=client_id,
             contractor_id=contractor_id,
@@ -231,7 +232,7 @@ class MilestoneSubmittedIndexer:
             terms_ipfs_hash="",  # Terms are off-chain metadata; the contract does not carry them.
         )
         agreement_stmt = agreement_stmt.on_conflict_do_update(
-            index_elements=[Agreement.onchain_agreement_id],
+            index_elements=[Agreement.chain_id, Agreement.onchain_agreement_id],
             set_={"onchain_agreement_id": agreement_stmt.excluded.onchain_agreement_id},
         ).returning(Agreement.id)
         agreement_id = (await session.execute(agreement_stmt)).scalar_one()
