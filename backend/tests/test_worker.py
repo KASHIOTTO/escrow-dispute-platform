@@ -1,5 +1,6 @@
 import uuid
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import pytest
 from eth_abi import decode, encode
@@ -15,7 +16,7 @@ from app.indexer.worker import (
     MILESTONE_SUBMITTED_SIGNATURE,
     IndexerSettings,
     MemoryCursorStore,
-    MilestoneSubmittedIndexer,
+    EscrowEventIndexer,
     _deadline_to_datetime,
 )
 from tests.conftest import SAMPLE_CID, apply_schema_sql, requires_db
@@ -24,8 +25,15 @@ ESCROW = "0x5FbDB2315678afecb367f032d93F642f64180aa3"
 CLIENT = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
 CONTRACTOR = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"
 DEADLINE = 1_800_000_000
-TOPIC0 = AsyncWeb3.to_hex(AsyncWeb3.keccak(text=MILESTONE_SUBMITTED_SIGNATURE))
+AMOUNT = 10**18
+DIGEST = bytes(range(32))
+CID = bytes32_to_cid_v0(DIGEST)
 
+TOPIC0 = AsyncWeb3.to_hex(AsyncWeb3.keccak(text=MILESTONE_SUBMITTED_SIGNATURE))
+TOPIC_AGREEMENT_CREATED = AsyncWeb3.to_hex(AsyncWeb3.keccak(text="AgreementCreated(uint256,address,address,address)"))
+TOPIC_MILESTONE_FUNDED = AsyncWeb3.to_hex(AsyncWeb3.keccak(text="MilestoneFunded(uint256,uint256,uint256,uint256)"))
+TOPIC_MILESTONE_APPROVED = AsyncWeb3.to_hex(AsyncWeb3.keccak(text="MilestoneApproved(uint256,uint256,uint256)"))
+TOPIC_MILESTONE_REFUNDED = AsyncWeb3.to_hex(AsyncWeb3.keccak(text="MilestoneRefunded(uint256,uint256,uint256)"))
 
 # ---------------------------------------------------------------- pure helpers
 def test_base58_matches_reference_vector():
@@ -88,14 +96,87 @@ class FakeChain(AsyncBaseProvider):
         self.milestones: dict[tuple[int, int], tuple] = {}
         self.get_logs_ranges: list[tuple[int, int]] = []
         self.failing_agreements: set[int] = set()
+        self.rpc_calls: list[str] = []        
+        self._next_agreement_id = 1
 
-    def submit(self, block: int, agreement_id: int, milestone_id: int, digest: bytes, amount: int = 10**18) -> None:
-        self.agreements[agreement_id] = (CLIENT, CONTRACTOR, "0x" + "00" * 19 + "03", b"", milestone_id)
-        self.milestones[(agreement_id, milestone_id)] = (amount, DEADLINE, 2, digest, 0)
+    def submit(self, agreement_id: int = 1, milestone_id: int = 1, digest: bytes = DIGEST, block: int | None = None, amount: int | None = None ) -> None:
+        blk = self._next_block(block)
+        if agreement_id not in self.agreements:
+            self.agreements[agreement_id] = (CLIENT, CONTRACTOR, "0x" + "00" * 20, b"", milestone_id)
+        existing = self.milestones.get((agreement_id, milestone_id))
+        if amount is None:
+            amount = existing[0] if existing else AMOUNT
+        dl = existing[1] if existing else DEADLINE
+        self.milestones[(agreement_id, milestone_id)] = (amount, dl, 2, digest, 0)
+
+        self._append_log(blk, TOPIC0, [
+            "0x" + agreement_id.to_bytes(32, "big").hex(),
+            "0x" + milestone_id.to_bytes(32, "big").hex(),
+        ], digest)
+        
+    def _next_block(self, block: int | None = None) -> int:
+        if block is not None:
+            self.head = max(self.head, block)
+            return block
+        self.head += 1
+        return self.head
+
+    def create_agreement(self, client: str = CLIENT, contractor: str = CONTRACTOR, arbitrator: str = "0x" + "00" * 20, block: int | None = None) -> int:
+        agreement_id = self._next_agreement_id
+        self._next_agreement_id += 1
+        blk = self._next_block(block)
+        self.agreements[agreement_id] = (client, contractor, arbitrator, b"", 0)
+        
+        client_topic = "0x000000000000000000000000" + client[2:].lower()
+        contractor_topic = "0x000000000000000000000000" + contractor[2:].lower()
+        data = encode(["address"], [AsyncWeb3.to_checksum_address(arbitrator)])
+        
+        self._append_log(blk, TOPIC_AGREEMENT_CREATED, [
+            "0x" + agreement_id.to_bytes(32, "big").hex(),
+            client_topic,
+            contractor_topic,
+        ], data)
+        return agreement_id
+
+    def fund(self, agreement_id: int, milestone_id: int, amount: int = AMOUNT, deadline: int = DEADLINE, block: int | None = None) -> None:
+        blk = self._next_block(block)
+        existing = self.milestones.get((agreement_id, milestone_id))
+        sub_hash = existing[3] if existing else b"\x00" * 32
+        self.milestones[(agreement_id, milestone_id)] = (amount, deadline, 1, sub_hash, 0)
+        
+        data = encode(["uint256", "uint256"], [amount, deadline])
+        self._append_log(blk, TOPIC_MILESTONE_FUNDED, [
+            "0x" + agreement_id.to_bytes(32, "big").hex(),
+            "0x" + milestone_id.to_bytes(32, "big").hex(),
+        ], data)
+
+    def approve(self, agreement_id: int, milestone_id: int, amount: int | None = None, block: int | None = None) -> None:
+        blk = self._next_block(block)
+        if amount is None:
+            existing = self.milestones.get((agreement_id, milestone_id))
+            amount = existing[0] if existing else AMOUNT
+        data = encode(["uint256"], [amount])
+        self._append_log(blk, TOPIC_MILESTONE_APPROVED, [
+            "0x" + agreement_id.to_bytes(32, "big").hex(),
+            "0x" + milestone_id.to_bytes(32, "big").hex(),
+        ], data)
+
+    def refund(self, agreement_id: int, milestone_id: int, amount: int | None = None, block: int | None = None) -> None:
+        blk = self._next_block(block)
+        if amount is None:
+            existing = self.milestones.get((agreement_id, milestone_id))
+            amount = existing[0] if existing else AMOUNT
+        data = encode(["uint256"], [amount])
+        self._append_log(blk, TOPIC_MILESTONE_REFUNDED, [
+            "0x" + agreement_id.to_bytes(32, "big").hex(),
+            "0x" + milestone_id.to_bytes(32, "big").hex(),
+        ], data)
+
+    def _append_log(self, block: int, topic0: str, indexed_topics: list[str], data: bytes) -> None:
         self.logs.append({
             "address": ESCROW,
-            "topics": [TOPIC0, "0x" + agreement_id.to_bytes(32, "big").hex(), "0x" + milestone_id.to_bytes(32, "big").hex()],
-            "data": "0x" + digest.hex(),
+            "topics": [topic0] + indexed_topics,
+            "data": "0x" + data.hex(),
             "blockNumber": hex(block),
             "blockHash": "0x" + f"{block:064x}",
             "transactionHash": "0x" + f"{block * 100 + len(self.logs):064x}",
@@ -103,12 +184,12 @@ class FakeChain(AsyncBaseProvider):
             "logIndex": hex(len(self.logs)),
             "removed": False,
         })
-        self.head = max(self.head, block)
 
     async def is_connected(self, show_traceback: bool = False) -> bool:
         return True
 
     async def make_request(self, method, params):
+        self.rpc_calls.append(method)
         if method == "eth_chainId":
             result = hex(self.chain_id)
         elif method == "eth_blockNumber":
@@ -118,10 +199,12 @@ class FakeChain(AsyncBaseProvider):
             low, high = int(flt["fromBlock"], 16), int(flt["toBlock"], 16)
             addresses = flt["address"] if isinstance(flt["address"], list) else [flt["address"]]
             self.get_logs_ranges.append((low, high))
+            wanted = flt["topics"][0] if isinstance(flt["topics"][0], list) else [flt["topics"][0]]
+            wanted_set = {w.lower() for w in wanted}
             result = [log for log in self.logs
                       if low <= int(log["blockNumber"], 16) <= high
                       and log["address"].lower() in {a.lower() for a in addresses}
-                      and log["topics"][0] == flt["topics"][0]]
+                      and log["topics"][0].lower() in wanted_set]
         elif method == "eth_call":
             call = params[0]
             data = bytes.fromhex((call.get("data") or call.get("input"))[2:])
@@ -142,23 +225,54 @@ class FakeChain(AsyncBaseProvider):
         return {"jsonrpc": "2.0", "id": 0, "result": result}
 
 
+
+
 @pytest.fixture
-async def indexer_env(pg_schema):
-    engine, _ = pg_schema
-    await apply_schema_sql(engine)  # index into the real production DDL
+async def env(pg_schema):
+    engine, _schema = pg_schema
+    await apply_schema_sql(engine)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
     chain = FakeChain()
-    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    w3 = AsyncWeb3(chain)
 
+    def make_indexer(*, start_block=0, batch_size=2000, confirmations=0, cursor=None):
+        return EscrowEventIndexer(
+            w3, ESCROW, factory, cursor or MemoryCursorStore(),
+            start_block=start_block, batch_size=batch_size, confirmations=confirmations,
+        )
+
+    return SimpleNamespace(chain=chain, w3=w3, factory=factory, make_indexer=make_indexer)
+
+@pytest.fixture
+async def indexer_env(env):
     def build(**kwargs):
-        return MilestoneSubmittedIndexer(AsyncWeb3(chain), ESCROW, sessions, kwargs.pop("cursor", MemoryCursorStore()),
-                                         **kwargs)
+        return env.make_indexer(**kwargs)
+    return env.chain, env.factory, build
 
-    return chain, sessions, build
+
+async def milestones(env) -> list[Milestone]:
+    async with env.factory() as session:
+        return list((await session.execute(select(Milestone).order_by(Milestone.milestone_index))).scalars())
+
+
+async def count(env, model) -> int:
+    async with env.factory() as session:
+        return (await session.execute(select(func.count()).select_from(model))).scalar_one()
 
 
 async def _count(sessions, model):
     async with sessions() as session:
         return (await session.execute(select(func.count()).select_from(model))).scalar_one()
+
+
+def lifecycle(chain: FakeChain, *, approve: bool = True) -> int:
+    agreement_id = chain.create_agreement()
+    chain.fund(agreement_id, 1, AMOUNT, DEADLINE)
+    chain.submit(agreement_id, 1, DIGEST)
+    if approve:
+        chain.approve(agreement_id, 1)
+    return agreement_id
+
 
 
 @requires_db
@@ -281,3 +395,96 @@ async def test_same_onchain_id_is_allowed_on_different_chains(indexer_env):
         session.add(Agreement(chain_id=31337, **common))  # same (chain, id) pair again: rejected
         with pytest.raises(Exception, match="unique_chain_agreement"):
             await session.commit()
+
+# New tests, testing events
+
+@requires_db
+async def test_agreement_creates_agreement_and_users(env):
+    env.chain.create_agreement()
+
+    assert await env.make_indexer().poll_once() == 1
+
+    async with env.factory() as session:
+        agreement = (await session.execute(select(Agreement))).scalar_one()
+        wallets = {u.wallet_address for u in (await session.execute(select(User))).scalars()}
+    assert agreement.chain_id == 31337
+    assert int(agreement.onchain_agreement_id) == 1
+    assert agreement.status == "CREATED"
+    assert wallets == {AsyncWeb3.to_checksum_address(CLIENT), AsyncWeb3.to_checksum_address(CONTRACTOR)}
+    assert await count(env, Milestone) == 0
+    assert "eth_call" not in env.chain.rpc_calls
+
+@requires_db
+async def test_funded_creates_deposited_milestone(env):
+    agreement_id = env.chain.create_agreement()
+    env.chain.fund(agreement_id, 1, AMOUNT, DEADLINE)
+
+    assert await env.make_indexer().poll_once() == 2
+
+    (m,) = await milestones(env)
+    assert m.state == "DEPOSITED"
+    assert m.milestone_index == 1
+    assert int(m.amount_wei) == AMOUNT
+    assert m.deadline == datetime.fromtimestamp(DEADLINE, tz=timezone.utc)
+    assert m.submission_ipfs_hash is None
+    assert "eth_call" not in env.chain.rpc_calls
+
+@requires_db
+async def test_submitted_sets_state_and_cid(env):
+    lifecycle(env.chain, approve=False)
+
+    await env.make_indexer().poll_once()
+
+    (m,) = await milestones(env)
+    assert m.state == "SUBMITTED"
+    assert m.submission_ipfs_hash == CID
+
+@requires_db
+async def test_approved_sets_approved_and_keeps_cid(env):
+    lifecycle(env.chain)
+
+    assert await env.make_indexer().poll_once() == 4
+
+    (m,) = await milestones(env)
+    assert m.state == "APPROVED"
+    assert m.submission_ipfs_hash == CID
+    assert int(m.amount_wei) == AMOUNT
+
+@requires_db
+async def test_refunded_from_deposited(env):
+    agreement_id = env.chain.create_agreement()
+    env.chain.fund(agreement_id, 1, AMOUNT, DEADLINE)
+    env.chain.refund(agreement_id, 1)
+
+    await env.make_indexer().poll_once()
+
+    (m,) = await milestones(env)
+    assert m.state == "REFUNDED"
+    assert m.submission_ipfs_hash is None
+
+@requires_db
+async def test_refunded_from_submitted(env):
+    agreement_id = lifecycle(env.chain, approve=False)
+    env.chain.refund(agreement_id, 1)
+
+    await env.make_indexer().poll_once()
+
+    (m,) = await milestones(env)
+    assert m.state == "REFUNDED"
+    assert m.submission_ipfs_hash == CID
+
+@requires_db
+async def test_milestones_in_one_agreement_are_independent(env):
+    agreement_id = env.chain.create_agreement()
+    env.chain.fund(agreement_id, 1, AMOUNT, DEADLINE)
+    env.chain.fund(agreement_id, 2, 2 * AMOUNT, DEADLINE)
+    env.chain.submit(agreement_id, 2, DIGEST)
+    env.chain.approve(agreement_id, 2)
+    env.chain.refund(agreement_id, 1)
+
+    await env.make_indexer().poll_once()
+
+    first, second = await milestones(env)
+    assert (first.milestone_index, first.state, int(first.amount_wei)) == (1, "REFUNDED", AMOUNT)
+    assert (second.milestone_index, second.state, int(second.amount_wei)) == (2, "APPROVED", 2 * AMOUNT)
+    assert await count(env, Agreement) == 1

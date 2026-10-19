@@ -3,6 +3,9 @@
 Polls an EVM JSON-RPC node (the local Anvil node, or Arbitrum Sepolia / Arbitrum One) for
 MilestoneEscrow `MilestoneSubmitted` events with AsyncWeb3 and mirrors them into PostgreSQL.
 
+Milestone state only ever moves FORWARD: INITIALIZED to DEPOSITED to SUBMITTED to APPROVED/REFUNDED
+The rule is enforced in SQL (see STATE_RANK), so replaying old blocks can never move a row backwards.
+
 Run:  python -m app.indexer.worker
 Env:  RPC_URL, ESCROW_CONTRACT_ADDRESS, DATABASE_URL, REDIS_URL (optional cursor store),
       INDEXER_START_BLOCK, INDEXER_CONFIRMATIONS, INDEXER_BLOCK_BATCH_SIZE,
@@ -17,7 +20,9 @@ import signal
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Protocol
+import uuid
 
+from sqlalchemy import case, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from web3 import AsyncHTTPProvider, AsyncWeb3
@@ -31,6 +36,26 @@ logger = logging.getLogger("escrow.indexer")
 
 MILESTONE_SUBMITTED_SIGNATURE = "MilestoneSubmitted(uint256,uint256,bytes32)"
 MAX_PG_INT = 2**31 - 1  # milestones.milestone_index is INT
+
+#Every event that's mirrored, keyed by name inside MilestoneEscrow.sol
+EVENT_SIGNATURES: dict[str, str] = {
+    "AgreementCreated": "AgreementCreated(uint256,address,address,address)",
+    "MilestoneFunded": "MilestoneFunded(uint256,uint256,uint256,uint256)",
+    "MilestoneSubmitted": MILESTONE_SUBMITTED_SIGNATURE,
+    "MilestoneApproved": "MilestoneApproved(uint256,uint256,uint256)",
+    "MilestoneRefunded": "MilestoneRefunded(uint256,uint256,uint256)",
+}
+
+# States that only move to a higher rank, not same or lower ranks.
+STATE_RANK: dict[str, int] = {
+    "INITIALIZED": 0,
+    "DEPOSITED": 1,
+    "SUBMITTED": 2,
+    "DISPUTED": 3,
+    "APPROVED": 4,
+    "REFUNDED": 4,
+    "RESOLVED": 4,
+}
 
 # Minimal ABI: the event we index plus the views used to hydrate rows.
 ESCROW_ABI: list[dict[str, Any]] = [
@@ -71,6 +96,49 @@ ESCROW_ABI: list[dict[str, Any]] = [
             {"name": "state", "type": "uint8"},
             {"name": "submissionIpfsHash", "type": "bytes32"},
             {"name": "disputeId", "type": "uint256"},
+        ],
+    },
+    # New ABI entries
+    {
+        "type": "event",
+        "name": "AgreementCreated",
+        "anonymous": False,
+        "inputs": [
+            {"name": "agreementId", "type": "uint256", "indexed": True},
+            {"name": "client", "type": "address", "indexed": True},
+            {"name": "contractor", "type": "address", "indexed": True},
+            {"name": "arbitrator", "type": "address", "indexed": False},
+        ],
+    },
+    {
+        "type": "event",
+        "name": "MilestoneFunded",
+        "anonymous": False,
+        "inputs": [
+            {"name": "agreementId", "type": "uint256", "indexed": True},
+            {"name": "milestoneId", "type": "uint256", "indexed": True},
+            {"name": "amount", "type": "uint256", "indexed": False},
+            {"name": "deadline", "type": "uint256", "indexed": False},
+        ],
+    },
+    {
+        "type": "event",
+        "name": "MilestoneApproved",
+        "anonymous": False,
+        "inputs": [
+            {"name": "agreementId", "type": "uint256", "indexed": True},
+            {"name": "milestoneId", "type": "uint256", "indexed": True},
+            {"name": "amount", "type": "uint256", "indexed": False},
+        ],
+    },
+    {
+        "type": "event",
+        "name": "MilestoneRefunded",
+        "anonymous": False,
+        "inputs": [
+            {"name": "agreementId", "type": "uint256", "indexed": True},
+            {"name": "milestoneId", "type": "uint256", "indexed": True},
+            {"name": "amount", "type": "uint256", "indexed": False},
         ],
     },
 ]
@@ -152,8 +220,11 @@ def _deadline_to_datetime(deadline: int) -> datetime:
     except (OverflowError, OSError, ValueError):
         return datetime.max.replace(tzinfo=timezone.utc)
 
+# SQL expression to turn a milestone state value into STATE_RANK
+def _state_rank(column):
+    return case(*[(column == state, rank) for state, rank in STATE_RANK.items()], else_=-1)
 
-class MilestoneSubmittedIndexer:
+class EscrowEventIndexer:
     def __init__(
         self,
         w3: AsyncWeb3,
@@ -169,6 +240,8 @@ class MilestoneSubmittedIndexer:
         self.address = AsyncWeb3.to_checksum_address(contract_address)
         self.contract = w3.eth.contract(address=self.address, abi=ESCROW_ABI)
         self.event = self.contract.events.MilestoneSubmitted()
+        self.topic_to_event = {AsyncWeb3.to_hex(AsyncWeb3.keccak(text=signature)).lower(): name for name, signature in EVENT_SIGNATURES.items()}
+        self.topics = list(self.topic_to_event)
         self.topic0 = AsyncWeb3.to_hex(AsyncWeb3.keccak(text=MILESTONE_SUBMITTED_SIGNATURE))
         self.session_factory = session_factory
         self.cursor = cursor
@@ -191,7 +264,7 @@ class MilestoneSubmittedIndexer:
         while from_block <= head:
             to_block = min(from_block + self.batch_size - 1, head)
             logs = await self.w3.eth.get_logs(
-                {"address": self.address, "topics": [self.topic0], "fromBlock": from_block, "toBlock": to_block}
+                {"address": self.address, "topics": [self.topics], "fromBlock": from_block, "toBlock": to_block}
             )
             if logs:
                 # One transaction per block range: the cursor only advances after the rows commit.
@@ -203,26 +276,68 @@ class MilestoneSubmittedIndexer:
         return synced
 
     async def sync_log(self, session: AsyncSession, log: Any) -> int:
-        event = self.event.process_log(log)
-        agreement_onchain_id = int(event["args"]["agreementId"])
-        milestone_index = int(event["args"]["milestoneId"])
-        cid = bytes32_to_cid_v0(bytes(event["args"]["ipfsHash"]))
-
-        if milestone_index > MAX_PG_INT:
-            logger.warning("Skipping milestone %s of agreement %s: index exceeds INT range",
-                           milestone_index, agreement_onchain_id)
+        """Apply one log to the database. Returns 1 if the event was handled, 0 if skipped."""
+        name = self.topic_to_event.get(AsyncWeb3.to_hex(log["topics"][0]).lower())
+        if name is None:
             return 0
-
-        client, contractor, *_ = await self.contract.functions.agreements(agreement_onchain_id).call()
-        amount_wei, deadline, *_ = await self.contract.functions.getMilestone(
-            agreement_onchain_id, milestone_index
-        ).call()
+        args = getattr(self.contract.events, name)().process_log(log)["args"]
         chain_id = await self.chain_id()
+        agreement_onchain_id = int(args["agreementId"])
+
+        if name == "AgreementCreated":
+            await self._ensure_agreement(
+                session, chain_id, agreement_onchain_id, client=args["client"], contractor=args["contractor"]
+            )
+        else:
+            milestone_index = int(args["milestoneId"])
+            if milestone_index > MAX_PG_INT:
+                logger.warning("Skipping milestone %s of agreement %s: index exceeds INT range",
+                               milestone_index, agreement_onchain_id)
+                return 0
+            # Pick the new state and whatever data this event carries
+            cid: str | None = None
+            amount: int | None = None
+            deadline: int | None = None
+            if name == "MilestoneFunded":
+                new_state, amount, deadline = "DEPOSITED", int(args["amount"]), int(args["deadline"])
+            elif name == "MilestoneSubmitted":
+                new_state, cid = "SUBMITTED", bytes32_to_cid_v0(bytes(args["ipfsHash"]))
+            elif name == "MilestoneApproved":
+                new_state, amount = "APPROVED", int(args["amount"])
+            else: 
+                new_state, amount = "REFUNDED", int(args["amount"])
+            agreement_pk = await self._ensure_agreement(session, chain_id, agreement_onchain_id)
+            await self._apply_milestone_event(
+                session, chain_id, agreement_pk, agreement_onchain_id, milestone_index,
+                new_state=new_state, cid=cid, amount=amount, deadline=deadline,)
+
+        logger.info("Synced %s agreement=%s block=%s tx=%s", name, agreement_onchain_id, log["blockNumber"], AsyncWeb3.to_hex(log["transactionHash"]))
+        return 1
+
+    async def _ensure_agreement(
+        self,
+        session: AsyncSession,
+        chain_id: int,
+        agreement_onchain_id: int,
+        *,
+        client: str | None = None,
+        contractor: str | None = None,
+    ) -> uuid.UUID:
+        """Return the agreements.id for this onchain agreement, creating the row if needed. """
+        if client is None or contractor is None:
+            existing = (await session.execute(
+                select(Agreement.id).where(
+                    Agreement.chain_id == chain_id,
+                    Agreement.onchain_agreement_id == agreement_onchain_id,
+                )
+            )).scalar_one_or_none()
+            if existing is not None:
+                return existing
+            client, contractor, *_ = await self.contract.functions.agreements(agreement_onchain_id).call()
 
         client_id = await self._upsert_user(session, client)
         contractor_id = await self._upsert_user(session, contractor)
-
-        agreement_stmt = insert(Agreement).values(
+        stmt = insert(Agreement).values(
             id=agreement_uuid(chain_id, self.address, agreement_onchain_id),
             chain_id=chain_id,
             onchain_agreement_id=agreement_onchain_id,
@@ -231,38 +346,74 @@ class MilestoneSubmittedIndexer:
             title=f"Agreement #{agreement_onchain_id}",
             terms_ipfs_hash="",  # Terms are off-chain metadata; the contract does not carry them.
         )
-        agreement_stmt = agreement_stmt.on_conflict_do_update(
+        stmt = stmt.on_conflict_do_update(
             index_elements=[Agreement.chain_id, Agreement.onchain_agreement_id],
-            set_={"onchain_agreement_id": agreement_stmt.excluded.onchain_agreement_id},
+            set_={"onchain_agreement_id": stmt.excluded.onchain_agreement_id},  # no-op so RETURNING yields the id
         ).returning(Agreement.id)
-        agreement_id = (await session.execute(agreement_stmt)).scalar_one()
+        return (await session.execute(stmt)).scalar_one()
 
-        deadline_at = _deadline_to_datetime(int(deadline))
-        milestone_stmt = insert(Milestone).values(
+    async def _apply_milestone_event(
+        self,
+        session: AsyncSession,
+        chain_id: int,
+        agreement_pk: uuid.UUID,
+        agreement_onchain_id: int,
+        milestone_index: int,
+        *,
+        new_state: str,
+        cid: str | None,
+        amount: int | None,
+        deadline: int | None,
+    ) -> None:
+        new_rank = STATE_RANK[new_state]
+        existing_id = (await session.execute(
+            select(Milestone.id).where(
+                Milestone.agreement_id == agreement_pk,
+                Milestone.milestone_index == milestone_index,
+            )
+        )).scalar_one_or_none()
+
+        changes: dict[str, Any] = {"state": new_state}
+        if cid is not None:
+            changes["submission_ipfs_hash"] = cid
+        if amount is not None:
+            changes["amount_wei"] = amount
+        if deadline is not None:
+            changes["deadline"] = _deadline_to_datetime(deadline)
+
+        if existing_id is not None:
+            await session.execute(
+                update(Milestone)
+                .where(Milestone.id == existing_id, _state_rank(Milestone.state) < new_rank)
+                .values(**changes)
+            )
+            return
+
+        # No row yet (worker started mid-chain): fill amount/deadline from the contract if the event
+        # did not carry them, because both columns are NOT NULL.
+        if amount is None or deadline is None:
+            chain_amount, chain_deadline, _state, chain_hash, _dispute = await self.contract.functions.getMilestone(
+                agreement_onchain_id, milestone_index
+            ).call()
+            changes.setdefault("amount_wei", int(chain_amount))
+            changes.setdefault("deadline", _deadline_to_datetime(int(chain_deadline)))
+            if "submission_ipfs_hash" not in changes and any(bytes(chain_hash)):
+                # We missed the MilestoneSubmitted log, but the contract still holds the digest.
+                changes["submission_ipfs_hash"] = bytes32_to_cid_v0(bytes(chain_hash))
+
+        stmt = insert(Milestone).values(
             id=milestone_uuid(chain_id, self.address, agreement_onchain_id, milestone_index),
-            agreement_id=agreement_id,
+            agreement_id=agreement_pk,
             milestone_index=milestone_index,
             title=f"Milestone #{milestone_index}",
-            amount_wei=int(amount_wei),
-            deadline=deadline_at,
-            state="SUBMITTED",
-            submission_ipfs_hash=cid,
+            **changes,
         )
-        milestone_stmt = milestone_stmt.on_conflict_do_update(
+        stmt = stmt.on_conflict_do_update(
             constraint="unique_agreement_milestone",
-            set_={
-                "state": "SUBMITTED",
-                "submission_ipfs_hash": cid,
-                "amount_wei": int(amount_wei),
-                "deadline": deadline_at,
-            },
+            set_=changes,
+            where=_state_rank(Milestone.state) < new_rank,
         )
-        await session.execute(milestone_stmt)
-        logger.info(
-            "Synced MilestoneSubmitted agreement=%s milestone=%s cid=%s block=%s tx=%s",
-            agreement_onchain_id, milestone_index, cid, log["blockNumber"], AsyncWeb3.to_hex(log["transactionHash"]),
-        )
-        return 1
+        await session.execute(stmt)
 
     @staticmethod
     async def _upsert_user(session: AsyncSession, wallet_address: str):
@@ -281,7 +432,7 @@ async def run(settings: IndexerSettings, stop_event: asyncio.Event | None = None
     w3 = AsyncWeb3(AsyncHTTPProvider(settings.rpc_url, request_kwargs={"timeout": 30}))
     session_factory = get_session_factory(settings.database_url)
     cursor: CursorStore = MemoryCursorStore()
-    indexer: MilestoneSubmittedIndexer | None = None
+    indexer: EscrowEventIndexer | None = None
     failures = 0
 
     logger.info("Indexer starting: rpc=%s contract=%s", settings.rpc_url, settings.contract_address)
@@ -294,9 +445,9 @@ async def run(settings: IndexerSettings, stop_event: asyncio.Event | None = None
                     if settings.redis_url:
                         cursor = RedisCursorStore(
                             settings.redis_url,
-                            f"indexer:{chain_id}:{settings.contract_address.lower()}:milestone_submitted:last_block",
+                            f"indexer:{chain_id}:{settings.contract_address.lower()}:escrow_events:last_block",
                         )
-                    indexer = MilestoneSubmittedIndexer(
+                    indexer = EscrowEventIndexer(
                         w3, settings.contract_address, session_factory, cursor,
                         start_block=settings.start_block,
                         confirmations=settings.confirmations,
@@ -305,7 +456,7 @@ async def run(settings: IndexerSettings, stop_event: asyncio.Event | None = None
                     logger.info("Connected to chain %s; resuming after block %s", chain_id, await cursor.get())
                 synced = await indexer.poll_once()
                 if synced:
-                    logger.info("Indexed %s MilestoneSubmitted event(s)", synced)
+                    logger.info("Indexed %s event(s)", synced)
                 failures = 0
             except Exception:  # keep polling through RPC/DB outages with exponential backoff
                 failures += 1
