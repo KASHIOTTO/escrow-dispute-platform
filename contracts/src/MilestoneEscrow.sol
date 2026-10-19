@@ -159,7 +159,26 @@ contract MilestoneEscrow is IArbitrable, ReentrancyGuard {
         return (m.amount, m.deadline, m.state, m.submissionIpfsHash, m.disputeId);
     }
 
-    function rule(uint256 _disputeID, uint256 _ruling) external override {
+    function raiseDispute(uint256 _agreementId, uint256 _milestoneId) external nonReentrant payable {
+        ContractAgreement storage ag = agreements[_agreementId];
+        require(msg.sender == ag.client, "Only client can raise dispute");
+
+        Milestone storage m = ag.milestones[_milestoneId];
+        require(m.state == MilestoneState.Submitted, "Milestone not submitted yet");
+
+        uint256 fee = ag.arbitrator.arbitrationCost(ag.arbitratorExtraData);
+        require(msg.value == fee, "Deposit must equal arbitration cost");
+
+        m.state = MilestoneState.Disputed;
+        uint256 disputeId = ag.arbitrator.createDispute{value: fee}(3, ag.arbitratorExtraData);
+        m.disputeId = disputeId;
+        disputeIdToAgreementId[disputeId] = _agreementId;
+        disputeIdToMilestoneId[disputeId] = _milestoneId;
+
+        emit DisputeRaised(_agreementId, _milestoneId, disputeId);
+    }
+
+    function rule(uint256 _disputeID, uint256 _ruling) external nonReentrant override {
         uint256 agId = disputeIdToAgreementId[_disputeID];
         uint256 mId = disputeIdToMilestoneId[_disputeID];
         ContractAgreement storage ag = agreements[agId];
@@ -167,8 +186,26 @@ contract MilestoneEscrow is IArbitrable, ReentrancyGuard {
 
         require(msg.sender == address(ag.arbitrator), "Only arbitrator can rule");
         require(m.state == MilestoneState.Disputed, "Milestone not disputed");
+        require(_ruling >= 1 && _ruling <= 3, "Ruling does not fall into the three valid choices");
 
         m.state = MilestoneState.Resolved;
+
+        uint256 payoutAmount = m.amount;
+        if (_ruling == 1) {
+            (bool success, ) = ag.client.call{value: payoutAmount}("");
+            require(success, "ETH payout to client failed");
+        }
+        else if (_ruling == 2) {
+            (bool success, ) = ag.contractor.call{value: payoutAmount}("");
+            require(success, "ETH payout to contractor failed");
+        }
+        else if (_ruling == 3) {
+            (bool success, ) = ag.client.call{value: payoutAmount/2}("");
+            require(success, "ETH payout to client failed");
+            (success, ) = ag.contractor.call{value: payoutAmount - payoutAmount/2}("");
+            require(success, "ETH payout to contractor failed");
+        }
+
         emit RulingExecuted(agId, mId, _ruling);
     }
 }

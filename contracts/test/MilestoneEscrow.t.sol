@@ -5,6 +5,40 @@ import "forge-std/Test.sol";
 import "../src/MilestoneEscrow.sol";
 import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 
+contract MockArbitrator is IArbitrator {
+    uint256 public disputeCount = 0;
+    uint256 randNonce;
+    IArbitrable escrow;
+    mapping(uint256 => IArbitrator.DisputeStatus) public disputeIdToDisputeStatus;
+
+    function createDispute(uint256 _choices, bytes calldata _extraData) external override payable returns (uint256) {
+        disputeCount++;
+        escrow = IArbitrable(msg.sender);
+        disputeIdToDisputeStatus[disputeCount] = IArbitrator.DisputeStatus.Waiting;
+        return disputeCount;
+    }
+
+    function arbitrationCost(bytes calldata _extraData) external override view returns (uint256) {
+        return 1;
+    }
+
+    function appeal(uint256 _disputeID, bytes calldata _extraData) external override payable {}
+
+    // pass a value in the range [1, 3] for _ruling
+    function decideRuling(uint256 _disputeID, uint256 _ruling) external {
+        disputeIdToDisputeStatus[_disputeID] = IArbitrator.DisputeStatus.Resolved;
+        escrow.rule(_disputeID, _ruling);
+    }
+    // use random number to decide ruling
+    function decideRuling(uint256 _disputeID) external {
+        randNonce++;
+        uint256 ruling = 1 + (uint256(keccak256(abi.encodePacked(block.timestamp,msg.sender,randNonce))) % 3);
+
+        disputeIdToDisputeStatus[_disputeID] = IArbitrator.DisputeStatus.Resolved;
+        escrow.rule(_disputeID, ruling);
+    }
+}
+
 // Contract for trying to call back into the escrow while it is being paid, reentrant test
 contract ReentrantContractor {
     MilestoneEscrow public immutable escrow;
