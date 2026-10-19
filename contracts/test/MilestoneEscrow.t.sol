@@ -7,21 +7,19 @@ import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 
 contract MockArbitrator is IArbitrator {
     uint256 public disputeCount = 0;
-    uint256 randNonce;
+    uint256 randNonce = 0;
     IArbitrable escrow;
     mapping(uint256 => IArbitrator.DisputeStatus) public disputeIdToDisputeStatus;
 
+    constructor(MilestoneEscrow _escrow) {escrow = _escrow;}
+
     function createDispute(uint256 _choices, bytes calldata _extraData) external override payable returns (uint256) {
         disputeCount++;
-        escrow = IArbitrable(msg.sender);
         disputeIdToDisputeStatus[disputeCount] = IArbitrator.DisputeStatus.Waiting;
         return disputeCount;
     }
 
-    function arbitrationCost(bytes calldata _extraData) external override view returns (uint256) {
-        return 1;
-    }
-
+    function arbitrationCost(bytes calldata _extraData) external override view returns (uint256) {return 1;}
     function appeal(uint256 _disputeID, bytes calldata _extraData) external override payable {}
 
     // pass a value in the range [1, 3] for _ruling
@@ -103,15 +101,18 @@ contract MilestoneEscrowTest is Test {
     MilestoneEscrow escrow;
     address payable client = payable(address(0x1));
     address payable contractor = payable(address(0x2));
-    address arbitrator = address(0x3);
+    address arbitrator;
 
     event AgreementCreated(
         uint256 indexed agreementId, address indexed client, address indexed contractor, address arbitrator
     );
     event MilestoneSubmitted(uint256 indexed agreementId, uint256 indexed milestoneId, bytes32 ipfsHash);
+    event DisputeRaised(uint256 indexed agreementId, uint256 indexed milestoneId, uint256 disputeId);
+    event RulingExecuted(uint256 indexed agreementId, uint256 indexed milestoneId, uint256 ruling);
 
     function setUp() public {
         escrow = new MilestoneEscrow();
+        arbitrator = address(new MockArbitrator(escrow));
 
         vm.deal(client, 100 ether);
     }
@@ -264,5 +265,195 @@ contract MilestoneEscrowTest is Test {
 
     }
 
+    function test_RaiseDispute() public {
+        vm.prank(client);
+        uint256 agId = escrow.createAgreement(contractor, arbitrator, "");
+        vm.prank(client);
+        escrow.fundMilestone{value: 1 gwei}(agId, 1, block.timestamp + 2 days);
+
+        bytes32 mockHash = keccak256("deliverable");
+        vm.prank(contractor);
+        escrow.submitMilestone(agId, 1, mockHash);
+
+        // Client raises dispute
+        (uint256 clientBalanceBefore, uint256 arbitratorBalanceBefore) = (client.balance, arbitrator.balance);
+        uint256 fee = MockArbitrator(arbitrator).arbitrationCost("");
+        vm.prank(client);
+        vm.expectEmit(true, true, false, true);
+        emit DisputeRaised(agId, 1, 1);
+        escrow.raiseDispute{value: fee}(agId, 1);
+        
+        // Check balances
+        (uint256 clientBalanceAfter, uint256 arbitratorBalanceAfter) = (client.balance, arbitrator.balance);
+        assertEq(clientBalanceBefore - clientBalanceAfter, fee);
+        assertEq(arbitratorBalanceAfter - arbitratorBalanceBefore, fee);
+
+        // check milestone's state and disputeId mappings
+        (,, MilestoneEscrow.MilestoneState state,, uint256 disputeId) = escrow.getMilestone(agId, 1);
+        assertEq(uint256(state), uint256(MilestoneEscrow.MilestoneState.Disputed));
+        assertEq(agId, escrow.disputeIdToAgreementId(disputeId));
+        assertEq(1, escrow.disputeIdToMilestoneId(disputeId));
+    }
+
+    function test_RaiseDispute_Reverts() public {
+        vm.prank(client);
+        uint256 agId = escrow.createAgreement(contractor, arbitrator, "");
+        vm.prank(client);
+        escrow.fundMilestone{value: 1 gwei}(agId, 1, block.timestamp + 2 days);
+
+        // Check invalid milestone state
+        uint256 fee = MockArbitrator(arbitrator).arbitrationCost("");
+        vm.prank(client);
+        vm.expectRevert("Milestone not submitted");
+        escrow.raiseDispute{value: fee}(agId, 1);
+
+        // submit milestone for next tests
+        bytes32 mockHash = keccak256("deliverable");
+        vm.prank(contractor);
+        escrow.submitMilestone(agId, 1, mockHash);
+
+        // Check invalid client & fee
+        vm.deal(contractor, fee);
+        vm.prank(contractor);
+        vm.expectRevert("Only client can raise dispute");
+        escrow.raiseDispute{value: fee}(agId, 1);
+        vm.prank(client);
+        vm.expectRevert("Deposit must equal arbitration cost");
+        escrow.raiseDispute{value: 0}(agId, 1);
+
+        // Milestone state should still be "Submitted"
+        (,, MilestoneEscrow.MilestoneState state,,) = escrow.getMilestone(agId, 1);
+        assertEq(uint256(state), uint256(MilestoneEscrow.MilestoneState.Submitted));
+    }
+
+    function test_Rule_ClientWins() public {
+        vm.prank(client);
+        uint256 agId = escrow.createAgreement(contractor, arbitrator, "");
+        vm.prank(client);
+        escrow.fundMilestone{value: 1 gwei}(agId, 1, block.timestamp + 2 days);
+
+        bytes32 mockHash = keccak256("deliverable");
+        vm.prank(contractor);
+        escrow.submitMilestone(agId, 1, mockHash);
+
+        uint256 fee = MockArbitrator(arbitrator).arbitrationCost("");
+        vm.prank(client);
+        escrow.raiseDispute{value: fee}(agId, 1);
+
+        // Rule
+        uint256 ruling = 1;
+        (uint256 payout,,,, uint256 disputeId) = escrow.getMilestone(agId, 1);
+        vm.expectEmit(true, true, true, true);
+        emit RulingExecuted(agId, 1, ruling);
+        (uint256 clientBalanceBefore, uint256 contractorBalanceBefore) = (client.balance, contractor.balance);
+        MockArbitrator(arbitrator).decideRuling(disputeId, ruling);
+
+        // Check
+        (uint256 clientBalanceAfter, uint256 contractorBalanceAfter) = (client.balance, contractor.balance);
+        assertEq(clientBalanceAfter - clientBalanceBefore, payout);
+        assertEq(contractorBalanceBefore - contractorBalanceAfter, 0);
+        (,,MilestoneEscrow.MilestoneState state,,) = escrow.getMilestone(agId, 1);
+        assertEq(uint256(state), uint256(MilestoneEscrow.MilestoneState.Resolved));
+    }
+
+    function test_Rule_ContractorWins() public {
+        vm.prank(client);
+        uint256 agId = escrow.createAgreement(contractor, arbitrator, "");
+        vm.prank(client);
+        escrow.fundMilestone{value: 1 gwei}(agId, 1, block.timestamp + 2 days);
+
+        bytes32 mockHash = keccak256("deliverable");
+        vm.prank(contractor);
+        escrow.submitMilestone(agId, 1, mockHash);
+
+        uint256 fee = MockArbitrator(arbitrator).arbitrationCost("");
+        vm.prank(client);
+        escrow.raiseDispute{value: fee}(agId, 1);
+
+        // Rule
+        uint256 ruling = 2;
+        (uint256 payout,,,, uint256 disputeId) = escrow.getMilestone(agId, 1);
+        vm.expectEmit(true, true, true, true);
+        emit RulingExecuted(agId, 1, ruling);
+        (uint256 clientBalanceBefore, uint256 contractorBalanceBefore) = (client.balance, contractor.balance);
+        MockArbitrator(arbitrator).decideRuling(disputeId, ruling);
+
+        // Check
+        (uint256 clientBalanceAfter, uint256 contractorBalanceAfter) = (client.balance, contractor.balance);
+        assertEq(contractorBalanceAfter - contractorBalanceBefore, payout);
+        assertEq(clientBalanceBefore - clientBalanceAfter, 0);
+        (,,MilestoneEscrow.MilestoneState state,,) = escrow.getMilestone(agId, 1);
+        assertEq(uint256(state), uint256(MilestoneEscrow.MilestoneState.Resolved));
+    }
+
+    function test_Rule_ClientContractorDraw() public {
+        vm.prank(client);
+        uint256 agId = escrow.createAgreement(contractor, arbitrator, "");
+        vm.prank(client);
+        escrow.fundMilestone{value: 1 gwei}(agId, 1, block.timestamp + 2 days);
+
+        bytes32 mockHash = keccak256("deliverable");
+        vm.prank(contractor);
+        escrow.submitMilestone(agId, 1, mockHash);
+
+        uint256 fee = MockArbitrator(arbitrator).arbitrationCost("");
+        vm.prank(client);
+        escrow.raiseDispute{value: fee}(agId, 1);
+
+        // Rule
+        uint256 ruling = 3;
+        (uint256 payout,,,, uint256 disputeId) = escrow.getMilestone(agId, 1);
+        vm.expectEmit(true, true, true, true);
+        emit RulingExecuted(agId, 1, ruling);
+        (uint256 clientBalanceBefore, uint256 contractorBalanceBefore) = (client.balance, contractor.balance);
+        MockArbitrator(arbitrator).decideRuling(disputeId, ruling);
+
+        // Check
+        (uint256 clientBalanceAfter, uint256 contractorBalanceAfter) = (client.balance, contractor.balance);
+        uint256 expectedContractorPayout = payout - payout/2;
+        assertEq(clientBalanceAfter - clientBalanceBefore, payout/2);
+        assertEq(contractorBalanceAfter - contractorBalanceBefore, expectedContractorPayout);
+
+        (,,MilestoneEscrow.MilestoneState state,,) = escrow.getMilestone(agId, 1);
+        assertEq(uint256(state), uint256(MilestoneEscrow.MilestoneState.Resolved));
+    }
+
+    function test_Rule_Reverts() public {
+        vm.prank(client);
+        uint256 agId = escrow.createAgreement(contractor, arbitrator, "");
+        vm.prank(client);
+        escrow.fundMilestone{value: 1 gwei}(agId, 1, block.timestamp + 2 days);
+
+        bytes32 mockHash = keccak256("deliverable");
+        vm.prank(contractor);
+        escrow.submitMilestone(agId, 1, mockHash);
+
+        // Check ruling does not work for random ID
+        vm.expectRevert("Invalid contract agreement");
+        MockArbitrator(arbitrator).decideRuling(9999999);
+
+        // Dispute
+        uint256 fee = MockArbitrator(arbitrator).arbitrationCost("");
+        vm.prank(client);
+        escrow.raiseDispute{value: fee}(agId, 1);
+        (,,,, uint256 disputeId) = escrow.getMilestone(agId, 1);
+
+        // Check rule function must be called by arbitrator
+        vm.expectRevert("Only arbitrator can rule");
+        escrow.rule(disputeId, 1);
+
+        // Check invalid ruling
+        vm.expectRevert("Ruling does not fall into the three valid choices");
+        MockArbitrator(arbitrator).decideRuling(disputeId, 4);
+        
+        // Milestone state should still be "Disputed"
+        (,, MilestoneEscrow.MilestoneState state,,) = escrow.getMilestone(agId, 1);
+        assertEq(uint256(state), uint256(MilestoneEscrow.MilestoneState.Disputed));
+
+        // Check milestone cannot be ruled again after already ruling
+        MockArbitrator(arbitrator).decideRuling(disputeId);
+        vm.expectRevert("Milestone not disputed");
+        MockArbitrator(arbitrator).decideRuling(disputeId);
+    }
 
 }

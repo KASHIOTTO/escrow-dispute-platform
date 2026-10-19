@@ -164,7 +164,7 @@ contract MilestoneEscrow is IArbitrable, ReentrancyGuard {
         require(msg.sender == ag.client, "Only client can raise dispute");
 
         Milestone storage m = ag.milestones[_milestoneId];
-        require(m.state == MilestoneState.Submitted, "Milestone not submitted yet");
+        require(m.state == MilestoneState.Submitted, "Milestone not submitted");
 
         uint256 fee = ag.arbitrator.arbitrationCost(ag.arbitratorExtraData);
         require(msg.value == fee, "Deposit must equal arbitration cost");
@@ -184,6 +184,7 @@ contract MilestoneEscrow is IArbitrable, ReentrancyGuard {
         ContractAgreement storage ag = agreements[agId];
         Milestone storage m = ag.milestones[mId];
 
+        require(agId != 0, "Invalid contract agreement");
         require(msg.sender == address(ag.arbitrator), "Only arbitrator can rule");
         require(m.state == MilestoneState.Disputed, "Milestone not disputed");
         require(_ruling >= 1 && _ruling <= 3, "Ruling does not fall into the three valid choices");
@@ -191,15 +192,15 @@ contract MilestoneEscrow is IArbitrable, ReentrancyGuard {
         m.state = MilestoneState.Resolved;
 
         uint256 payoutAmount = m.amount;
-        if (_ruling == 1) {
+        if (_ruling == 1) { // client wins
             (bool success, ) = ag.client.call{value: payoutAmount}("");
             require(success, "ETH payout to client failed");
         }
-        else if (_ruling == 2) {
+        else if (_ruling == 2) { // contractor wins
             (bool success, ) = ag.contractor.call{value: payoutAmount}("");
             require(success, "ETH payout to contractor failed");
         }
-        else if (_ruling == 3) {
+        else if (_ruling == 3) { // payout is split
             (bool success, ) = ag.client.call{value: payoutAmount/2}("");
             require(success, "ETH payout to client failed");
             (success, ) = ag.contractor.call{value: payoutAmount - payoutAmount/2}("");
