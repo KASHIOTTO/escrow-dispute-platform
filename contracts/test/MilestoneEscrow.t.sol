@@ -438,9 +438,12 @@ contract MilestoneEscrowTest is Test {
         escrow.raiseDispute{value: fee}(agId, 1);
         (,,,, uint256 disputeId) = escrow.getMilestone(agId, 1);
 
-        // Check rule function must be called by arbitrator
+        // Check rule function must be called by correct arbitrator
         vm.expectRevert("Only arbitrator can rule");
         escrow.rule(disputeId, 1);
+        MockArbitrator wrongArbitrator = new MockArbitrator(escrow);
+        vm.expectRevert("Only arbitrator can rule");
+        wrongArbitrator.decideRuling(disputeId);
 
         // Check invalid ruling
         vm.expectRevert("Ruling does not fall into the three valid choices");
