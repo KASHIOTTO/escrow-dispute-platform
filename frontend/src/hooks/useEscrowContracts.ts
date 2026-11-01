@@ -1,6 +1,6 @@
 import { useCallback, useMemo } from 'react'
 import { parseEventLogs, type Address, type Hex } from 'viem'
-import { useReadContract, useWaitForTransactionReceipt, useWriteContract } from 'wagmi'
+import { useReadContract, useReadContracts, useWaitForTransactionReceipt, useWriteContract } from 'wagmi'
 import { milestoneEscrowAbi } from '../abis/MilestoneEscrow'
 import { env } from '../config/env'
 
@@ -139,4 +139,45 @@ export function useMilestone(agreementId: bigint | undefined, milestoneId: bigin
     }
   }, [query.data])
   return { ...query, milestone }
+}
+
+export type MilestoneRow =
+  | {id: bigint; loaded: false; loading: boolean; error: Error | null}
+  | {
+    id: bigint
+    loaded: true
+    amount: bigint
+    deadline: bigint
+    state: MilestoneStateName
+    submissionIpfsHash: Hex
+    disputeId: bigint }
+
+export function useMilestones(agreementId: bigint | undefined, milestoneCount: bigint | undefined) {
+  const ids = useMemo(
+    () => Array.from({length: Number(milestoneCount ?? 0n)}, (_,i) => BigInt(i+1)), [milestoneCount]
+  )
+  const query = useReadContracts({
+    contracts: agreementId === undefined ? [] : ids.map((id) => ({...escrow, functionName: 'getMilestone', args: [agreementId, id]}) as const),
+    query: {enabled:agreementId !== undefined && ids.length > 0}
+  })
+
+  const milestones = useMemo(
+    () => ids.map((id, i): MilestoneRow => {
+      const result = query.data?.[i]
+      if (!result || result.status !== 'success') return {id, loaded: false, loading: !result, error: result?.error ?? null}
+      const [amount, deadline, state, submissionIpfsHash, disputeId] = result.result as readonly [
+        bigint, bigint, number, Hex, bigint
+      ]
+      return {
+        id,
+        loaded: true,
+        amount,
+        deadline,
+        state: MILESTONE_STATES[state] ?? 'Initialized',
+        submissionIpfsHash,
+        disputeId
+      }
+    }), [ids, query.data]
+  )
+  return {...query, milestones}
 }

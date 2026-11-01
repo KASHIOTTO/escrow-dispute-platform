@@ -207,6 +207,24 @@ export const milestoneEscrowAbi = [
   },
   {
     "type": "function",
+    "name": "raiseDispute",
+    "inputs": [
+      {
+        "name": "_agreementId",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "_milestoneId",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "outputs": [],
+    "stateMutability": "payable"
+  },
+  {
+    "type": "function",
     "name": "refundMilestone",
     "inputs": [
       {
@@ -450,5 +468,10 @@ export const milestoneEscrowAbi = [
       }
     ],
     "anonymous": false
+  },
+  {
+    "type": "error",
+    "name": "ReentrancyGuardReentrantCall",
+    "inputs": []
   }
 ] as const

@@ -13,7 +13,7 @@ const links = [
 export function Layout() {
     return(
         <main className="app">
-            <header className="appheader">
+            <header className="app__header">
                 <div>
                     <h1>Milestone Escrow</h1>
                     <p className="muted">
@@ -32,7 +32,7 @@ export function Layout() {
             </nav>
 
             {env.configErrors.length > 0 ? (
-                <div className="statuserror" role="alert">
+                <div className="status status--error" role="alert">
                     <p>Fix frontend .env configuration before continuing.</p>
                     <ul>
                         {env.configErrors.map((m) => (
