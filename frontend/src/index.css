@@ -54,6 +54,10 @@ button.secondary { background: transparent; color: var(--text); border: 1px soli
 .form button.secondary { align-self: flex-start; }
 button:disabled { opacity: 0.5; cursor: not-allowed; }
 
+.nav { display: flex; gap: 1rem; margin: 1rem 0; flex-wrap: wrap; }
+.nav a { text-decoration: none; padding: 0.25rem 0.5rem; border-bottom: 2px solid transparent; }
+.nav a.active { border-bottom-color: currentColor; font-weight: 600; }
+
 .status { margin: 4px 0; font-size: 0.9rem; }
 .status--error { color: var(--error); }
 .status--success { color: var(--success); }
