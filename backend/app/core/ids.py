@@ -20,3 +20,11 @@ def milestone_uuid(chain_id: int, escrow_address: str, onchain_agreement_id: int
         ESCROW_ID_NAMESPACE,
         f"{chain_id}:{escrow_address.lower()}:milestone:{onchain_agreement_id}:{milestone_index}",
     )
+
+
+def dispute_uuid(chain_id: int, arbitrator_address: str, arbitrator_dispute_id: int) -> uuid.UUID:
+    """Deterministic id for an arbitrator's dispute (the court numbers disputes, not the escrow)."""
+    return uuid.uuid5(
+        ESCROW_ID_NAMESPACE,
+        f"{chain_id}:{arbitrator_address.lower()}:dispute:{arbitrator_dispute_id}",
+    )

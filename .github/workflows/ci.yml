@@ -13,7 +13,7 @@ concurrency:
 jobs:
   contracts:
     name: Foundry build, tests & fuzzing
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # pinned: ubuntu-latest is moving to 26.04, which Playwright 1.56 cannot install browsers on
     steps:
       - uses: actions/checkout@v4
         with:
@@ -33,7 +33,7 @@ jobs:
 
   backend:
     name: Pytest (Python 3.11)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # pinned: ubuntu-latest is moving to 26.04, which Playwright 1.56 cannot install browsers on
     services:
       postgres:
         image: postgres:15
@@ -45,10 +45,22 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U escrow_user -d escrow_test"
           --health-interval 5s --health-timeout 5s --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 3s --health-retries 10
     env:
       TEST_DATABASE_URL: postgresql+asyncpg://escrow_user:escrow_pass@localhost:5432/escrow_test
+      TEST_REDIS_URL: redis://localhost:6379/15
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive # tests/chain compiles test contracts against contracts/src + OpenZeppelin
+      - name: Install Foundry (anvil + forge for the live-chain keeper tests)
+        uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: stable
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -58,13 +70,13 @@ jobs:
       - name: Install dependencies
         working-directory: ./backend
         run: pip install -r requirements-dev.txt
-      - name: Run Pytest
+      - name: Run Pytest (unit, PostgreSQL, Redis/BullMQ and live-chain tests) with coverage
         working-directory: ./backend
-        run: pytest -v
+        run: pytest -v --cov=app --cov-report=term-missing --cov-fail-under=80
 
   frontend:
     name: Vite production build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # pinned: ubuntu-latest is moving to 26.04, which Playwright 1.56 cannot install browsers on
     steps:
       - uses: actions/checkout@v4
       - name: Set up Node.js
@@ -80,11 +92,23 @@ jobs:
 
   e2e:
     name: Playwright E2E (happy path)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # pinned: ubuntu-latest is moving to 26.04, which Playwright 1.56 cannot install browsers on
     needs: [contracts, backend, frontend]
+    services:
+      postgres: # the API authorizes uploads from indexed data; playwright.config.ts creates escrow_e2e
+        image: postgres:15
+        env:
+          POSTGRES_USER: escrow_user
+          POSTGRES_PASSWORD: escrow_pass
+          POSTGRES_DB: escrow_db
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U escrow_user -d escrow_db"
+          --health-interval 5s --health-timeout 5s --health-retries 10
     env:
       CI: true
       PYTHON: python
+      E2E_DATABASE_URL: postgresql+asyncpg://escrow_user:escrow_pass@127.0.0.1:5432/escrow_e2e
     steps:
       - uses: actions/checkout@v4
         with:

@@ -7,8 +7,7 @@ from sqlalchemy.schema import CreateTable
 from app.db.models import Base
 from tests.conftest import TEST_DATABASE_URL, apply_schema_sql, requires_db
 
-EXPECTED_TABLES = {"users", "agreements", "milestones", "disputes", "dispute_evidence", "voting_rounds"}
-
+EXPECTED_TABLES = {"users", "agreements", "milestones", "disputes", "dispute_evidence", "voting_rounds", "milestone_submissions", "juror_draws", "chain_events"}
 
 def test_models_cover_every_schema_table():
     assert set(Base.metadata.tables) == EXPECTED_TABLES
@@ -24,7 +23,7 @@ def test_every_primary_key_is_server_generated_uuid():
 def test_key_column_types_match_schema_sql():
     tables = Base.metadata.tables
     for table, column in [("agreements", "onchain_agreement_id"), ("milestones", "amount_wei"),
-                          ("disputes", "arbitrator_dispute_id")]:
+                          ("disputes", "arbitrator_dispute_id"), ("juror_draws", "slashed_amount")]:
         col_type = tables[table].c[column].type
         assert isinstance(col_type, Numeric) and (col_type.precision, col_type.scale) == (78, 0)
     assert tables["users"].c.wallet_address.type.length == 42
@@ -43,6 +42,11 @@ def test_ddl_contains_named_constraints_and_defaults():
     assert "DEFAULT 'INITIALIZED'" in ddl["milestones"]
     assert "DEFAULT 'WAITING'" in ddl["disputes"]
     assert any(index.name == "idx_users_wallet" for index in Base.metadata.tables["users"].indexes)
+    assert ("CONSTRAINT unique_arbitrator_dispute UNIQUE (chain_id, arbitrator_address, arbitrator_dispute_id)"
+            in ddl["disputes"])
+    assert "CONSTRAINT unique_round_juror UNIQUE (dispute_id, round_index, juror_id)" in ddl["juror_draws"]
+    assert "CONSTRAINT unique_chain_log UNIQUE (chain_id, tx_hash, log_index)" in ddl["chain_events"]
+    assert "DEFAULT '{}'::jsonb" in ddl["chain_events"]  
 
 
 COLUMNS_SQL = text("""
@@ -92,4 +96,4 @@ async def test_models_create_the_same_database_schema_as_schema_sql(pg_schema):
     assert from_orm["columns"] == from_sql["columns"]
     assert from_orm["constraints"] == from_sql["constraints"]
     assert from_orm["indexes"] == from_sql["indexes"]
-    assert len(from_sql["columns"]) == 43
+    assert len(from_sql["columns"]) == 81

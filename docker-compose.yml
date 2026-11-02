@@ -52,8 +52,6 @@ services:
     command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
     ports:
       - "8000:8000"
-    volumes:
-      - ./backend/app:/app/app
     depends_on:
       db:
         condition: service_healthy
@@ -66,8 +64,19 @@ services:
       PINATA_SECRET_API_KEY: ${PINATA_SECRET_API_KEY:-}
       PINATA_JWT: ${PINATA_JWT:-}
       IPFS_MOCK: ${IPFS_MOCK:-false}
+      IPFS_CACHE_DIR: /data/ipfs-cache
+      IPFS_GATEWAY_URL: ${IPFS_GATEWAY_URL:-https://gateway.pinata.cloud}
       MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-26214400}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
+      # Sign-In with Ethereum + JWT
+      JWT_SECRET: ${JWT_SECRET:-}
+      JWT_TTL_SECONDS: ${JWT_TTL_SECONDS:-43200}
+      SIWE_DOMAINS: ${SIWE_DOMAINS:-localhost:5173,127.0.0.1:5173}
+      SIWE_CHAIN_IDS: ${SIWE_CHAIN_IDS:-31337,421614,42161}
+      COURT_NAMES: ${COURT_NAMES:-0:General Court}
+    volumes:
+      - ./backend/app:/app/app
+      - ipfscache:/data/ipfs-cache  
 
   indexer:
     build: ./backend
@@ -85,9 +94,30 @@ services:
       ESCROW_CONTRACT_ADDRESS: ${ESCROW_CONTRACT_ADDRESS:-0x5FbDB2315678afecb367f032d93F642f64180aa3}
       DATABASE_URL: postgresql+asyncpg://${DB_USER:-escrow_user}:${DB_PASSWORD:-escrow_pass}@db:5432/${DB_NAME:-escrow_db}
       REDIS_URL: redis://redis:6379/0
+      ARBITRATOR_CONTRACT_ADDRESS: ${ARBITRATOR_CONTRACT_ADDRESS:-}
       INDEXER_START_BLOCK: ${INDEXER_START_BLOCK:-0}
       INDEXER_CONFIRMATIONS: ${INDEXER_CONFIRMATIONS:-0}
       INDEXER_POLL_INTERVAL_SECONDS: ${INDEXER_POLL_INTERVAL_SECONDS:-2}
+
+  keeper:
+    build: ./backend
+    # BullMQ keepers: the scheduler turns deadline events into delayed jobs; the worker signs the transactions.
+    command: python -m app.keepers --role all
+    restart: unless-stopped
+    depends_on:
+      anvil:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      RPC_URL: http://anvil:8545
+      ESCROW_CONTRACT_ADDRESS: ${ESCROW_CONTRACT_ADDRESS:-0x5FbDB2315678afecb367f032d93F642f64180aa3}
+      ARBITRATOR_CONTRACT_ADDRESS: ${ARBITRATOR_CONTRACT_ADDRESS:-}
+      REDIS_URL: redis://redis:6379/0
+      # Anvil account #9 by default (public dev key). Use a dedicated, funded key on Arbitrum.
+      KEEPER_PRIVATE_KEY: ${KEEPER_PRIVATE_KEY:-0x2a871d0798f97d79848a013d4936a73bf4cc922c825d33c1cf7073dff6d409c6}
+      KEEPER_GRACE_SECONDS: ${KEEPER_GRACE_SECONDS:-2}
+      KEEPER_START_BLOCK: ${KEEPER_START_BLOCK:-0}
 
   frontend:
     build: ./frontend
@@ -111,3 +141,4 @@ services:
 
 volumes:
   pgdata:
+  ipfscache:
