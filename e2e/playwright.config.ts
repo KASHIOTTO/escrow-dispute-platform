@@ -5,6 +5,10 @@ const ESCROW_CONTRACT_ADDRESS = process.env.ESCROW_CONTRACT_ADDRESS ?? '0x5FbDB2
 const API_URL = process.env.E2E_API_URL ?? 'http://127.0.0.1:8000'
 const APP_URL = process.env.E2E_APP_URL ?? 'http://127.0.0.1:5173'
 const PYTHON = process.env.PYTHON ?? 'python'
+// A dedicated database, reset on every run (the dev database is never touched). Needs a running PostgreSQL:
+// `docker compose up -d db` locally; a service container in CI.
+const DATABASE_URL =
+  process.env.E2E_DATABASE_URL ?? 'postgresql+asyncpg://escrow_user:escrow_pass@127.0.0.1:5432/escrow_e2e'
 // Locally, reuse an already running stack (docker compose up, or the dev servers); CI always boots fresh.
 const reuseExistingServer = !process.env.CI
 
@@ -43,10 +47,27 @@ export default defineConfig({
       stdout: 'pipe',
     },
     {
-      // FastAPI with IPFS_MOCK=true: uploads return a deterministic CIDv0 instead of calling Pinata.
-      command: `${PYTHON} -m uvicorn app.main:app --host 127.0.0.1 --port 8000`,
+      // FastAPI + the chain indexer in one process (EMBED_INDEXER), on a freshly reset database. The deliverable
+      // endpoint authorizes the contractor from indexed data, and IPFS_MOCK=true returns deterministic CIDv0s.
+      command:
+        `${PYTHON} -m app.db.init --create-database --reset --yes && ` +
+        `${PYTHON} -m uvicorn app.main:app --host 127.0.0.1 --port 8000`,
       cwd: '../backend',
-      env: withEnv({ IPFS_MOCK: 'true', CORS_ORIGINS: `${APP_URL},http://localhost:5173` }),
+      env: withEnv({
+        IPFS_MOCK: 'true',
+        CORS_ORIGINS: `${APP_URL},http://localhost:5173`,
+        DATABASE_URL,
+        EMBED_INDEXER: 'true',
+        RPC_URL: ANVIL_RPC_URL,
+        ESCROW_CONTRACT_ADDRESS,
+        ARBITRATOR_CONTRACT_ADDRESS: '',
+        REDIS_URL: '', // in-memory indexer cursor: every run indexes the fresh Anvil chain from block 0
+        INDEXER_POLL_INTERVAL_SECONDS: '0.5',
+        INDEXER_MAX_BACKOFF_SECONDS: '2', // Anvil may still be deploying when the backend starts
+        INDEXER_WAIT_SECONDS: '15',
+        JWT_SECRET: process.env.JWT_SECRET ?? 'e2e-only-jwt-secret-not-for-production-use',
+        SIWE_DOMAINS: `${new URL(APP_URL).host},localhost:5173`,
+      }),
       url: `${API_URL}/health`,
       reuseExistingServer,
       timeout: 120_000,

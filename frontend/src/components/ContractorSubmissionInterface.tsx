@@ -1,8 +1,9 @@
 import { useState, type FormEvent } from 'react'
-import { useAccount } from 'wagmi'
-import { ipfsGatewayLink } from '../config/env'
+import { useAccount, useSignMessage } from 'wagmi'
+import { env, ipfsGatewayLink } from '../config/env'
 import { useSubmitMilestone } from '../hooks/useEscrowContracts'
 import { submitDeliverable, type SubmissionResponse } from '../lib/api'
+import { ensureSession } from '../lib/auth'
 import { cidV0ToBytes32 } from '../lib/cid'
 import { TxStatus } from './TxStatus'
 
@@ -12,7 +13,8 @@ type Upload = SubmissionResponse & { cid: string; agreementId: bigint; milestone
 
 /** Contractor flow: upload the deliverable through the FastAPI IPFS proxy, then anchor its CID on-chain. */
 export function ContractorSubmissionInterface() {
-  const { isConnected } = useAccount()
+  const { address, isConnected } = useAccount()
+  const { signMessageAsync } = useSignMessage()
   const [agreementId, setAgreementId] = useState('')
   const [milestoneIndex, setMilestoneIndex] = useState('1')
   const [title, setTitle] = useState('')
@@ -26,18 +28,29 @@ export function ContractorSubmissionInterface() {
   const submit = useSubmitMilestone()
 
   const canUpload =
-    isUint(agreementId) && isUint(milestoneIndex) && !!title.trim() && !!description.trim() && !!file && !uploading
+    !!address &&
+    isUint(agreementId) &&
+    isUint(milestoneIndex) &&
+    !!title.trim() &&
+    !!description.trim() &&
+    !!file &&
+    !uploading
 
   async function onUpload(event: FormEvent) {
     event.preventDefault()
-    if (!canUpload || !file) return
+    if (!canUpload || !file || !address) return
     setUploading(true)
     setUploadError(null)
     setUpload(null)
     submit.reset()
     try {
       const ids = { agreementId: BigInt(agreementId), milestoneIndex: BigInt(milestoneIndex) }
-      const response = await submitDeliverable({ ...ids, title: title.trim(), description: description.trim(), file })
+      // The API only accepts deliverables from the agreement's contractor: sign in (one signature) if needed.
+      const token = await ensureSession(address, env.chain.id, signMessageAsync)
+      const response = await submitDeliverable(
+        { ...ids, title: title.trim(), description: description.trim(), file },
+        token,
+      )    
       setUpload({ ...response, ...ids })
     } catch (error) {
       setUploadError(error instanceof Error ? error.message : String(error))

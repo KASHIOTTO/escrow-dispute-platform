@@ -1,0 +1,8 @@
+# pytest --cov=app (pytest-cov). SQLAlchemy's asyncio layer switches greenlets, so coverage must follow them.
+[run]
+source = app
+concurrency = greenlet,thread
+
+[report]
+skip_covered = true
+show_missing = true

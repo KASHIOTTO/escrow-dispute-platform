@@ -7,3 +7,5 @@ SQLAlchemy[asyncio]==2.0.54
 asyncpg==0.30.0
 web3==7.16.0
 redis==6.4.0
+PyJWT==2.14.0
+bullmq==3.4.6

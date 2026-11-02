@@ -25,3 +25,6 @@ export const agreementUuid = (chainId: number, escrowAddress: string, agreementI
 
 export const milestoneUuid = (chainId: number, escrowAddress: string, agreementId: bigint, milestoneIndex: bigint) =>
   uuidV5(`${chainId}:${escrowAddress.toLowerCase()}:milestone:${agreementId}:${milestoneIndex}`)
+
+export const disputeUuid = (chainId: number, arbitratorAddress: string, arbitratorDisputeId: bigint) =>
+  uuidV5(`${chainId}:${arbitratorAddress.toLowerCase()}:dispute:${arbitratorDisputeId}`)

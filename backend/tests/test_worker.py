@@ -27,6 +27,7 @@ CONTRACTOR = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"
 DEADLINE = 1_800_000_000
 AMOUNT = 10**18
 DIGEST = bytes(range(32))
+BLOCK_TIME_0 = 1_700_000_000 # FakeChain block n has timestamp BLOCK_TIME_0 + 12 * n 
 CID = bytes32_to_cid_v0(DIGEST)
 
 TOPIC0 = AsyncWeb3.to_hex(AsyncWeb3.keccak(text=MILESTONE_SUBMITTED_SIGNATURE))
@@ -194,6 +195,9 @@ class FakeChain(AsyncBaseProvider):
             result = hex(self.chain_id)
         elif method == "eth_blockNumber":
             result = hex(self.head)
+        elif method == "eth_getBlockByNumber":
+            number = int(params[0], 16)
+            result = {"number": hex(number), "hash": "0x" + f"{number:064x}", "timestamp": hex(BLOCK_TIME_0 + 12 * number), "transactions": []}
         elif method == "eth_getLogs":
             flt = params[0]
             low, high = int(flt["fromBlock"], 16), int(flt["toBlock"], 16)

@@ -1,6 +1,10 @@
 """Off-chain IPFS proxy: pins uploads to Pinata so browser clients never hold Pinata credentials."""
 import hashlib
 import json
+import logging
+import os
+import re
+from pathlib import Path
 from typing import Any, Mapping
 
 import httpx
@@ -8,6 +12,8 @@ from fastapi import HTTPException, UploadFile, status
 
 from app.core.cid import b58encode
 from app.core.config import env_bool, env_float, env_int, env_str
+
+logger = logging.getLogger("escrow.ipfs")
 
 DEFAULT_PINATA_BASE_URL = "https://api.pinata.cloud"
 DEFAULT_MAX_UPLOAD_BYTES = 25 * 1024 * 1024
@@ -36,6 +42,47 @@ def _keyvalues(metadata: Mapping[str, Any] | None) -> dict[str, str]:
             continue
         cleaned[str(key)[:MAX_KEYVALUE_LENGTH]] = str(value)[:MAX_KEYVALUE_LENGTH]
     return cleaned
+
+_CACHE_KEY = re.compile(r"^[A-Za-z0-9]{10,100}$")  # CIDv0/v1 characters only: no path traversal
+
+
+def cache_dir() -> Path | None:
+    """Local fallback cache (spec: IPFS evidence-loss mitigation). Disabled when IPFS_CACHE_DIR is empty."""
+    configured = env_str("IPFS_CACHE_DIR")
+    return Path(configured) if configured else None
+
+
+def cache_put(cid: str, content: bytes, content_type: str | None, filename: str | None) -> None:
+    directory = cache_dir()
+    if directory is None or not _CACHE_KEY.match(cid):
+        return
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        target = directory / cid
+        tmp = directory / f".{cid}.{os.getpid()}.tmp"
+        tmp.write_bytes(content)
+        os.replace(tmp, target)  # atomic: readers never see a partial file
+        (directory / f"{cid}.json").write_text(json.dumps({
+            "content_type": content_type or "application/octet-stream",
+            "filename": filename,
+            "size": len(content),
+        }))
+    except OSError:
+        logger.exception("Could not write IPFS cache entry for %s", cid)
+
+
+def cache_get(cid: str) -> tuple[Path, dict[str, Any]] | None:
+    directory = cache_dir()
+    if directory is None or not _CACHE_KEY.match(cid):
+        return None
+    target = directory / cid
+    if not target.is_file():
+        return None
+    try:
+        meta = json.loads((directory / f"{cid}.json").read_text())
+    except (OSError, ValueError):
+        meta = {}
+    return target, meta
 
 
 def mock_cid(content: bytes) -> str:
@@ -84,11 +131,13 @@ async def pin_file_to_ipfs(
         raise HTTPException(status_code=422, detail="Uploaded file is empty")
 
     if env_bool("IPFS_MOCK"):
-        return mock_cid(content)
+        cid = mock_cid(content)
+        cache_put(cid, content, file.content_type, file.filename)
+        return cid
 
     filename = file.filename or "deliverable"
     pinata_metadata = {"name": (name or filename)[:MAX_KEYVALUE_LENGTH], "keyvalues": _keyvalues(metadata)}
-    return await _post_to_pinata(
+    cid = await _post_to_pinata(
         "/pinning/pinFileToIPFS",
         client,
         headers=_auth_headers(),
@@ -99,6 +148,8 @@ async def pin_file_to_ipfs(
             "pinataOptions": json.dumps({"cidVersion": 0}),
         },
     )
+    cache_put(cid, content, file.content_type, file.filename)
+    return cid
 
 
 async def pin_json_to_ipfs(
@@ -107,9 +158,13 @@ async def pin_json_to_ipfs(
     name: str | None = None,
     client: httpx.AsyncClient | None = None,
 ) -> str:
+    encoded = json.dumps(json_data, sort_keys=True).encode()
     if env_bool("IPFS_MOCK"):
-        return mock_cid(json.dumps(json_data, sort_keys=True).encode())
-    body: dict[str, Any] = {"pinataContent": json_data, "pinataOptions": {"cidVersion": 0}}
-    if name:
-        body["pinataMetadata"] = {"name": name[:MAX_KEYVALUE_LENGTH]}
-    return await _post_to_pinata("/pinning/pinJSONToIPFS", client, headers=_auth_headers(), json=body)
+        cid = mock_cid(encoded)
+    else:
+        body: dict[str, Any] = {"pinataContent": json_data, "pinataOptions": {"cidVersion": 0}}
+        if name:
+            body["pinataMetadata"] = {"name": name[:MAX_KEYVALUE_LENGTH]}
+        cid = await _post_to_pinata("/pinning/pinJSONToIPFS", client, headers=_auth_headers(), json=body)
+    cache_put(cid, encoded, "application/json", f"{cid}.json")
+    return cid      

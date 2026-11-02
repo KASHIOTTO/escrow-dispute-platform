@@ -1,4 +1,5 @@
 import { env } from '../config/env'
+import { authHeaders, clearSession } from './auth'
 import { agreementUuid, milestoneUuid } from './ids'
 
 /** Response body of POST /api/v1/agreements/{agreement_id}/milestones/{milestone_id}/submit (201). */
@@ -29,7 +30,10 @@ function describeError(status: number, body: FastApiError | null): string {
 }
 
 /** Pushes the binary deliverable to the FastAPI IPFS proxy and returns the response plus the bare CID. */
-export async function submitDeliverable(upload: DeliverableUpload): Promise<SubmissionResponse & { cid: string }> {
+export async function submitDeliverable(
+  upload: DeliverableUpload, 
+  token: string,
+): Promise<SubmissionResponse & { cid: string }> {
   const [agreementKey, milestoneKey] = await Promise.all([
     agreementUuid(env.chain.id, env.escrowAddress, upload.agreementId),
     milestoneUuid(env.chain.id, env.escrowAddress, upload.agreementId, upload.milestoneIndex),
@@ -42,8 +46,10 @@ export async function submitDeliverable(upload: DeliverableUpload): Promise<Subm
 
   const response = await fetch(`${env.apiUrl}/api/v1/agreements/${agreementKey}/milestones/${milestoneKey}/submit`, {
     method: 'POST',
+    headers: authHeaders(token), // only the agreement's contractor may submit (JWT from sign-in with eth) 
     body: form, // the browser sets the multipart boundary header
   })
+  if (response.status === 401) clearSession() // expired or revoked: the next attempt signs in again
   const body = (await response.json().catch(() => null)) as (SubmissionResponse & FastApiError) | null
   if (!response.ok || !body) throw new Error(describeError(response.status, body))
 

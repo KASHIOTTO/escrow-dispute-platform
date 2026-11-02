@@ -25,3 +25,17 @@ def env_bool(name: str, default: bool = False) -> bool:
 
 def env_list(name: str, default: str = "") -> list[str]:
     return [item.strip() for item in os.getenv(name, default).split(",") if item.strip()]
+
+
+def env_int_list(name: str, default: str = "") -> list[int]:
+    return [int(item) for item in env_list(name, default)]
+
+
+def env_int_map(name: str, default: str = "") -> dict[int, str]:
+    """Parse "0:General Court,1:Software Development Subcourt" into {0: "...", 1: "..."}."""
+    mapping: dict[int, str] = {}
+    for item in env_list(name, default):
+        key, _, value = item.partition(":")
+        if key.strip().isdigit() and value.strip():
+            mapping[int(key)] = value.strip()
+    return mapping

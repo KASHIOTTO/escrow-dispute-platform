@@ -4,6 +4,9 @@ __pycache__/
 venv/
 .venv/
 .pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
 
 # Node / frontend / e2e
 node_modules/
@@ -29,3 +32,6 @@ Thumbs.db
 .env
 .env.*
 !.env.example
+
+# Local IPFS fallback cache (IPFS_CACHE_DIR)
+.ipfs-cache/
