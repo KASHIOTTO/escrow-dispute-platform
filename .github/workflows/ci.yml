@@ -13,7 +13,7 @@ concurrency:
 jobs:
   contracts:
     name: Foundry build, tests & fuzzing
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # pinned: ubuntu-latest is moving to 26.04, which Playwright 1.56 cannot install browsers on
     steps:
       - uses: actions/checkout@v4
         with:
@@ -33,7 +33,7 @@ jobs:
 
   backend:
     name: Pytest (Python 3.11)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # pinned: ubuntu-latest is moving to 26.04, which Playwright 1.56 cannot install browsers on
     services:
       postgres:
         image: postgres:15
@@ -76,7 +76,7 @@ jobs:
 
   frontend:
     name: Vite production build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # pinned: ubuntu-latest is moving to 26.04, which Playwright 1.56 cannot install browsers on
     steps:
       - uses: actions/checkout@v4
       - name: Set up Node.js
@@ -92,7 +92,7 @@ jobs:
 
   e2e:
     name: Playwright E2E (happy path)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # pinned: ubuntu-latest is moving to 26.04, which Playwright 1.56 cannot install browsers on
     needs: [contracts, backend, frontend]
     services:
       postgres: # the API authorizes uploads from indexed data; playwright.config.ts creates escrow_e2e
