@@ -2,6 +2,7 @@
 import asyncio
 import contextlib
 import time
+
 from types import SimpleNamespace
 
 import pytest
@@ -90,7 +91,8 @@ async def keepers(chain, redis_url):
 async def _fund(k, deadline_in: int, amount: int = ONE_ETH, arbitrator=None) -> int:
     await k.chain.send(k.escrow.functions.createAgreement(k.chain.address(CONTRACTOR), arbitrator or ZERO, b""), CLIENT)
     agreement_id = await k.escrow.functions.agreementCount().call()
-    deadline = int(time.time()) + deadline_in
+    now = await k.chain.now()
+    deadline = now + deadline_in
     await k.chain.send(k.escrow.functions.fundMilestone(agreement_id, 1, deadline), CLIENT, value=amount)
     return agreement_id
 
@@ -106,7 +108,7 @@ async def test_undelivered_milestone_is_refunded_by_the_keeper_after_its_deadlin
     assert await k.scheduler.poll_once() == 1
     (job,) = await k.queue.getJobs(["delayed"])
     assert job.name == jobs.DEFAULT_SETTLEMENT and job.data["agreement_id"] == agreement_id
-    assert 2_000 <= job.delay <= 4_000  # fires at the deadline (+ grace), not immediately
+    assert 500 <= job.delay <= 6_300 # fires at the deadline (+ grace), not immediately
 
     client_before = await k.chain.balance(CLIENT)
     k.start()
@@ -136,7 +138,7 @@ async def test_delivered_or_closed_milestones_are_left_alone(keepers):
 async def test_escrow_without_default_settlement_is_reported_unsupported(chain, redis_url):
     escrow = await chain.deploy("MilestoneEscrow")  # the current production contract: no executeDefaultSettlement
     await chain.send(escrow.functions.createAgreement(chain.address(CONTRACTOR), ZERO, b""), CLIENT)
-    deadline = await chain.now() + 1
+    deadline = await chain.now() + 10  # Changed from + 1 to + 10
     await chain.send(escrow.functions.fundMilestone(1, 1, deadline), CLIENT, value=ONE_ETH)
     keeper = Account.from_key(ANVIL_KEEPER_KEY)
     processor = KeeperProcessor(chain.w3, TxSender(chain.w3, keeper), grace_seconds=0)

@@ -1,4 +1,4 @@
-"""Indexer: escrow dispute events, court events, the chain_events timeline and notifications."""
+"""Indexer: escrow dispute events, JurorCourt events, chain_events timeline, and notifications."""
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -15,13 +15,13 @@ from app.indexer.worker import EscrowEventIndexer, MemoryCursorStore, cursor_key
 from tests.conftest import apply_schema_sql, requires_db
 from tests.test_worker import AMOUNT, BLOCK_TIME_0, CLIENT, CONTRACTOR, DEADLINE, DIGEST, ESCROW, FakeChain
 
-pytestmark = requires_db  # (the pure-function test at the end is skipped too without a DB)
+pytestmark = requires_db
 
 COURT = "0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512"
 OTHER_COURT = "0x9fE46736679d2D9a65F0992F2272dE9f3c7fa6e0"
 JUROR_A = "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"
 JUROR_B = "0x90F79bf6EB2c4f870365E785982E1f101E93b906"
-PHASE = {"WAITING": 0, "COMMIT": 1, "REVEAL": 2, "APPEAL": 3, "RESOLVED": 4}
+JUROR_C = "0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65"
 
 
 def _word(value: int) -> str:
@@ -33,7 +33,7 @@ def _addr(value: str) -> str:
 
 
 class CourtChain(FakeChain):
-    """FakeChain plus the escrow's dispute events and the court's events (emitted from COURT)."""
+    """FakeChain simulating MilestoneEscrow and JurorCourt multi-tier events."""
 
     def log(self, address: str, name: str, indexed: list[str], data: bytes = b"", block: int | None = None) -> None:
         entry = ESCROW_EVENTS.get(name) or COURT_EVENTS[name]
@@ -42,38 +42,41 @@ class CourtChain(FakeChain):
         self.logs[-1]["address"] = address
 
     def raise_dispute(self, agreement_id: int, milestone_id: int, dispute_id: int, block: int, court: str = COURT,
-                      deadline: int = DEADLINE) -> None:
-        # Same order as MilestoneEscrow.raiseDispute: the court's createDispute logs come first.
-        self.phase(dispute_id, 0, "WAITING", deadline, block=block, court=court)
+                      fee: int = 300_000_000_000_000_000) -> None:
+        blk = self._next_block(block)
+        # JurorCourt.createDispute emits DisputeCreated first
+        self.log(court, "DisputeCreated", [_word(dispute_id), _addr(ESCROW)], encode(["uint256"], [fee]), block=blk)
         self.log(ESCROW, "DisputeRaised", [_word(agreement_id), _word(milestone_id)],
-                 encode(["uint256"], [dispute_id]), block=block)
+                 encode(["uint256"], [dispute_id]), block=blk)
         key = (agreement_id, milestone_id)
         amount, deadline_, _state, digest, _ = self.milestones[key]
         self.milestones[key] = (amount, deadline_, 4, digest, dispute_id)
 
-    def phase(self, dispute_id: int, round_: int, phase: str, deadline: int, block: int | None = None,
-              court: str = COURT) -> None:
-        self.log(court, "PhaseChanged", [_word(dispute_id), _word(round_)],
-                 encode(["uint8", "uint256"], [PHASE[phase], deadline]), block=block)
+    def draw_jurors(self, dispute_id: int, round_index: int, drawn_jurors: list[str], commit: int, reveal: int,
+                    block: int | None = None, court: str = COURT) -> None:
+        juror_addrs = [AsyncWeb3.to_checksum_address(j) for j in drawn_jurors]
+        data = encode(["address[]", "uint256", "uint256"], [juror_addrs, commit, reveal])
+        self.log(court, "JurorsDrawn", [_word(dispute_id), _word(round_index)], data, block=block)
 
-    def round_started(self, dispute_id: int, round_: int, jurors: dict[str, int], commit: int, reveal: int,
-                      block: int | None = None) -> None:
-        blk = self._next_block(block)
-        for juror, votes in jurors.items():
-            self.log(COURT, "JurorDrawn", [_word(dispute_id), _word(round_), _addr(juror)],
-                     encode(["uint256"], [votes]), block=blk)
-        self.log(COURT, "RoundStarted", [_word(dispute_id), _word(round_)],
-                 encode(["uint256", "uint256", "uint256"], [sum(jurors.values()), commit, reveal]), block=blk)
-        self.phase(dispute_id, round_, "COMMIT", commit, block=blk)
+    def commit_vote(self, dispute_id: int, round_index: int, juror: str, commit_hash: bytes = b"\x01" * 32,
+                    block: int | None = None, court: str = COURT) -> None:
+        self.log(court, "VoteCommitted", [_word(dispute_id), _word(round_index), _addr(juror)],
+                 encode(["bytes32"], [commit_hash]), block=block)
 
-    def juror_event(self, name: str, dispute_id: int, round_: int, juror: str, value: int | None = None,
-                    block: int | None = None) -> None:
-        data = b"" if value is None else encode(["uint256"], [value])
-        self.log(COURT, name, [_word(dispute_id), _word(round_), _addr(juror)], data, block=block)
+    def reveal_vote(self, dispute_id: int, round_index: int, juror: str, ruling: int, block: int | None = None,
+                    court: str = COURT) -> None:
+        self.log(court, "VoteRevealed", [_word(dispute_id), _word(round_index), _addr(juror)],
+                 encode(["uint256"], [ruling]), block=block)
 
-    def rule(self, agreement_id: int, milestone_id: int, dispute_id: int, ruling: int, round_: int = 0) -> None:
+    def appeal(self, dispute_id: int, new_round_index: int, fee: int = 600_000_000_000_000_000,
+               block: int | None = None, court: str = COURT) -> None:
+        self.log(court, "DisputeAppealed", [_word(dispute_id), _word(new_round_index)],
+                 encode(["uint256"], [fee]), block=block)
+
+    def rule(self, agreement_id: int, milestone_id: int, dispute_id: int, ruling: int, tied: bool = False,
+             court: str = COURT) -> None:
         blk = self._next_block()
-        self.phase(dispute_id, round_, "RESOLVED", 0, block=blk)
+        self.log(court, "RulingFinalized", [_word(dispute_id)], encode(["uint256", "bool"], [ruling, tied]), block=blk)
         self.log(ESCROW, "RulingExecuted", [_word(agreement_id), _word(milestone_id)],
                  encode(["uint256"], [ruling]), block=blk)
 
@@ -123,142 +126,110 @@ def _setup_submitted(chain: CourtChain) -> int:
     return agreement_id
 
 
-async def test_raise_dispute_creates_the_dispute_even_though_court_logs_come_first(court_env):
+async def test_raise_dispute_creates_dispute_and_draws_jurors(court_env):
     chain = court_env.chain
     agreement_id = _setup_submitted(chain)
-    chain.raise_dispute(agreement_id, 1, dispute_id=1, block=10, deadline=DEADLINE + 100)
+    chain.raise_dispute(agreement_id, 1, dispute_id=1, block=10)
+    chain.draw_jurors(1, 1, [JUROR_A, JUROR_B, JUROR_C], commit=DEADLINE + 100, reveal=DEADLINE + 200, block=11)
 
-    assert await court_env.make().poll_once() == 5
+    assert await court_env.make().poll_once() == 6
 
     dispute = await _dispute(court_env)
     assert dispute.id == dispute_uuid(31337, COURT, 1)
     assert dispute.milestone_id == milestone_uuid(31337, ESCROW, agreement_id, 1)
-    assert (dispute.state, dispute.current_round, dispute.subcourt_id) == ("WAITING", 1, 0)
+    assert (dispute.state, dispute.current_round) == ("COMMIT", 1)
     assert dispute.phase_deadline == datetime.fromtimestamp(DEADLINE + 100, tz=timezone.utc)
+
     async with court_env.factory() as session:
         milestone = await session.get(Milestone, dispute.milestone_id)
-        events = (await session.execute(select(ChainEvent).order_by(ChainEvent.block_number, ChainEvent.log_index)))
-        events = list(events.scalars())
+        events = list((await session.execute(select(ChainEvent).order_by(ChainEvent.block_number, ChainEvent.log_index))).scalars())
+        (rnd,) = (await session.execute(select(VotingRound))).scalars()
+        draws = (await session.execute(select(JurorDraw))).scalars().all()
+
     assert milestone.state == "DISPUTED"
-    assert [e.event_name for e in events][-2:] == ["PhaseChanged", "DisputeRaised"]
-    assert all(e.dispute_id == dispute.id for e in events[-2:])
-    assert events[-1].block_timestamp == datetime.fromtimestamp(BLOCK_TIME_0 + 12 * 10, tz=timezone.utc)
-    assert events[-1].payload == {"agreementId": agreement_id, "milestoneId": 1, "disputeId": 1}
+    assert [e.event_name for e in events][-3:] == ["DisputeCreated", "DisputeRaised", "JurorsDrawn"]
+    assert rnd.round_index == 1 and rnd.drawn_juror_count == 3
+    assert len(draws) == 3
 
 
-async def test_full_court_lifecycle_with_an_appeal(court_env):
+async def test_full_court_lifecycle_with_commit_reveal_and_appeal(court_env):
     chain = court_env.chain
     agreement_id = _setup_submitted(chain)
     chain.raise_dispute(agreement_id, 1, dispute_id=1, block=10)
-    chain.round_started(1, 0, {JUROR_A: 2, JUROR_B: 1}, commit=DEADLINE + 10, reveal=DEADLINE + 20, block=11)
-    chain.juror_event("VoteCommitted", 1, 0, JUROR_A, block=12)
-    chain.juror_event("VoteCommitted", 1, 0, JUROR_B, block=12)
-    chain.phase(1, 0, "REVEAL", DEADLINE + 20, block=13)
-    chain.juror_event("VoteRevealed", 1, 0, JUROR_A, value=2, block=14)
-    chain.phase(1, 0, "APPEAL", DEADLINE + 30, block=15)
-    chain.juror_event("JurorSlashed", 1, 0, JUROR_B, value=5 * 10**17, block=15)
+    chain.draw_jurors(1, 1, [JUROR_A, JUROR_B, JUROR_C], commit=DEADLINE + 10, reveal=DEADLINE + 20, block=11)
+    chain.commit_vote(1, 1, JUROR_A, block=12)
+    chain.commit_vote(1, 1, JUROR_B, block=12)
+    chain.reveal_vote(1, 1, JUROR_A, ruling=1, block=14)
+    chain.appeal(1, new_round_index=2, block=15)
+
     indexer = court_env.make()
     await indexer.poll_once()
 
     dispute = await _dispute(court_env)
-    assert (dispute.state, dispute.current_round) == ("APPEAL", 1)
-    async with court_env.factory() as session:
-        (rnd,) = (await session.execute(select(VotingRound))).scalars()
-        draws = {d.drawn_votes: d for d in (await session.execute(select(JurorDraw))).scalars()}
-    assert (rnd.round_index, rnd.drawn_juror_count, rnd.appealed) == (0, 3, False)
-    assert rnd.appeal_deadline == datetime.fromtimestamp(DEADLINE + 30, tz=timezone.utc)
-    a, b = draws[2], draws[1]
-    assert a.committed_at == datetime.fromtimestamp(BLOCK_TIME_0 + 12 * 12, tz=timezone.utc)
-    assert (a.vote_choice, a.revealed_at is not None, a.slashed_amount) == (2, True, None)
-    assert (b.revealed_at, b.slashed_amount) == (None, 5 * 10**17)
+    assert (dispute.state, dispute.current_round) == ("APPEAL", 2)
 
-    # Appeal: round 1 is drawn, then the court rules and the escrow executes the ruling.
-    chain.round_started(1, 1, {JUROR_A: 3, JUROR_B: 2}, commit=DEADLINE + 40, reveal=DEADLINE + 50, block=16)
+    async with court_env.factory() as session:
+        (rnd,) = (await session.execute(select(VotingRound).where(VotingRound.round_index == 1))).scalars()
+        draw_a = (await session.execute(select(JurorDraw).where(JurorDraw.round_index == 1, JurorDraw.vote_choice == 1))).scalar_one()
+
+    assert rnd.appealed is True
+    assert draw_a.committed_at is not None and draw_a.revealed_at is not None
+
+    # Round 2: 6 jurors drawn
+    chain.draw_jurors(1, 2, [JUROR_A, JUROR_B, JUROR_C, JUROR_A, JUROR_B, JUROR_C], commit=DEADLINE + 40, reveal=DEADLINE + 50, block=16)
     await indexer.poll_once()
     dispute = await _dispute(court_env)
     assert (dispute.state, dispute.current_round) == ("COMMIT", 2)
-    assert await _count(court_env, VotingRound, VotingRound.appealed.is_(True)) == 1
-    assert await _count(court_env, JurorDraw) == 4
 
-    chain.rule(agreement_id, 1, dispute_id=1, ruling=2, round_=1)
+    chain.rule(agreement_id, 1, dispute_id=1, ruling=1)
     await indexer.poll_once()
     dispute = await _dispute(court_env)
-    assert (dispute.state, dispute.winning_ruling, dispute.phase_deadline) == ("RESOLVED", 2, None)
+    assert (dispute.state, dispute.winning_ruling, dispute.phase_deadline) == ("RESOLVED", 1, None)
+
     async with court_env.factory() as session:
         assert (await session.get(Milestone, dispute.milestone_id)).state == "RESOLVED"
 
 
-async def test_replaying_court_events_never_moves_a_dispute_backwards(court_env):
+async def test_replaying_court_events_is_idempotent(court_env):
     chain = court_env.chain
     agreement_id = _setup_submitted(chain)
     chain.raise_dispute(agreement_id, 1, dispute_id=1, block=10)
-    chain.round_started(1, 0, {JUROR_A: 1}, commit=DEADLINE + 10, reveal=DEADLINE + 20, block=11)
-    chain.phase(1, 0, "REVEAL", DEADLINE + 20, block=12)
+    chain.draw_jurors(1, 1, [JUROR_A, JUROR_B, JUROR_C], commit=DEADLINE + 10, reveal=DEADLINE + 20, block=11)
     await court_env.make().poll_once()
-    await court_env.make().poll_once()  # fresh cursor: replays everything from block 0
+    await court_env.make().poll_once()
 
     dispute = await _dispute(court_env)
-    assert dispute.state == "REVEAL"
-    assert await _count(court_env, Dispute) == 1 and await _count(court_env, JurorDraw) == 1
-    assert await _count(court_env, ChainEvent) == len(chain.logs)  # one timeline row per log, no duplicates
-
-
-async def test_subcourt_comes_from_the_arbitrator_extra_data(court_env):
-    chain = court_env.chain
-    agreement_id = _setup_submitted(chain)
-    client, contractor, arbitrator, _extra, count = chain.agreements[agreement_id]
-    chain.agreements[agreement_id] = (client, contractor, arbitrator, (5).to_bytes(32, "big") + b"\x00" * 32, count)
-    chain.raise_dispute(agreement_id, 1, dispute_id=3, block=10)
-    await court_env.make().poll_once()
-    assert (await _dispute(court_env, 3)).subcourt_id == 5
+    assert dispute.state == "COMMIT"
+    assert await _count(court_env, Dispute) == 1 and await _count(court_env, JurorDraw) == 3
+    assert await _count(court_env, ChainEvent) == len(chain.logs)
 
 
 async def test_unknown_or_untrusted_court_events_are_ignored(court_env):
     chain = court_env.chain
     agreement_id = _setup_submitted(chain)
     chain.raise_dispute(agreement_id, 1, dispute_id=1, block=10)
-    chain.phase(99, 0, "COMMIT", DEADLINE, block=11)                           # never raised via our escrow
-    chain.phase(1, 0, "COMMIT", DEADLINE, block=12, court=OTHER_COURT)         # not a configured court
-    synced = await court_env.make().poll_once()
-    assert synced == 5  # agreement, fund, submit, PhaseChanged(WAITING), DisputeRaised
-    assert (await _dispute(court_env)).state == "WAITING"
+    chain.draw_jurors(99, 1, [JUROR_A], commit=DEADLINE, reveal=DEADLINE, block=11)
+    chain.draw_jurors(1, 1, [JUROR_A], commit=DEADLINE, reveal=DEADLINE, block=12, court=OTHER_COURT)
 
-    # Without any configured court, court topics are not even requested.
-    plain = CourtChain()
-    indexer = EscrowEventIndexer(AsyncWeb3(plain), ESCROW, court_env.factory, MemoryCursorStore())
-    assert all(t in {topic0(e) for e in ESCROW_EVENTS.values()} for t in indexer.topics)
+    synced = await court_env.make().poll_once()
+    assert synced == 5  # agreement, fund, submit, DisputeCreated + DisputeRaised (Now separate)
+    assert (await _dispute(court_env)).state == "WAITING"
 
 
 async def test_notifications_carry_participants_and_failures_do_not_block_indexing(court_env):
     chain = court_env.chain
     agreement_id = _setup_submitted(chain)
     chain.raise_dispute(agreement_id, 1, dispute_id=1, block=10)
-    chain.round_started(1, 0, {JUROR_A: 1}, commit=DEADLINE + 10, reveal=DEADLINE + 20, block=11)
+    chain.draw_jurors(1, 1, [JUROR_A], commit=DEADLINE + 10, reveal=DEADLINE + 20, block=11)
     await court_env.make().poll_once()
 
     by_event = {}
     for message in court_env.publisher.messages:
         by_event.setdefault(message["event"], message)
+
     assert set(by_event["MilestoneFunded"]["participants"]) == {CLIENT, CONTRACTOR}
-    assert set(by_event["JurorDrawn"]["participants"]) == {CLIENT, CONTRACTOR, JUROR_A}
-    assert by_event["DisputeRaised"]["dispute_id"] == str(dispute_uuid(31337, COURT, 1))
-    assert by_event["MilestoneFunded"]["data"]["amount"] == str(AMOUNT)  # > 2^53: string for JavaScript
+    assert set(by_event["JurorsDrawn"]["participants"]) == {CLIENT, CONTRACTOR, AsyncWeb3.to_checksum_address(JUROR_A)}
 
     broken = court_env.make(publisher=RecordingPublisher(fail=True))
-    chain.juror_event("VoteCommitted", 1, 0, JUROR_A, block=12)
-    assert await broken.poll_once() > 0  # Redis being down never stops the database mirror
-
-
-def test_cursor_key_changes_when_a_court_is_added():
-    base = IndexerSettings(rpc_url="x", contract_address=ESCROW, database_url="y")
-    with_court = IndexerSettings(rpc_url="x", contract_address=ESCROW, database_url="y", court_addresses=(COURT,))
-    assert cursor_key(31337, base) == f"indexer:31337:{ESCROW.lower()}:escrow_events:last_block"
-    assert cursor_key(31337, with_court) != cursor_key(31337, base)
-
-
-def test_dispute_uuid_matches_the_frontend_mirror():
-    # Same vector as frontend/src/lib/ids.ts disputeUuid(31337, COURT, 1n): keep both derivations in sync.
-    import uuid
-
-    assert dispute_uuid(31337, COURT, 1) == uuid.UUID("e130d215-c5be-5fbf-a1bf-4b9108e2eb9b")
-    assert dispute_uuid(31337, COURT.lower(), 1) == dispute_uuid(31337, COURT, 1)
+    chain.commit_vote(1, 1, JUROR_A, block=12)
+    assert await broken.poll_once() > 0

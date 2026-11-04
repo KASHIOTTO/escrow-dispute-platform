@@ -100,9 +100,15 @@ class KeeperScheduler:
             return added
         return 0
 
+    async def _chain_time(self) -> int:
+        try:
+            return int((await self.w3.eth.get_block("pending"))["timestamp"])
+        except Exception:  # RPCs without "pending" support
+            return int((await self.w3.eth.get_block("latest"))["timestamp"])
+
     async def _add(self, name: str, data: dict[str, Any], job_id: str) -> int:
         fire_at = data["deadline"] + self.settings.grace_seconds
-        delay_ms = max(0, int((fire_at - self.clock()) * 1000))
+        delay_ms = max(0, int((fire_at - await self._chain_time()) * 1000))
         await self.queue.add(name, data, {
             "jobId": job_id,  # an existing job with this id makes this a no-op
             "delay": delay_ms,
@@ -113,3 +119,5 @@ class KeeperScheduler:
         })
         logger.info("Scheduled %s in %.1fs", job_id, delay_ms / 1000)
         return 1
+
+    

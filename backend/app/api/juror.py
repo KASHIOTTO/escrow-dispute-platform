@@ -83,8 +83,11 @@ async def juror_dashboard(
             milestone_index=dispute.milestone.milestone_index,
             amount_wei=str(int(dispute.milestone.amount_wei)),
         )
-        current = draw.round_index == dispute.current_round - 1
-        (active if current and dispute.state != "RESOLVED" else past).append(item)
+        is_active = (
+                    dispute.state != "RESOLVED" and 
+                    (draw.round_index == dispute.current_round or draw.round_index == dispute.current_round - 1)
+                )
+        (active if is_active else past).append(item)
 
     def urgency(item: DrawnDispute):
         return item.phase_deadline or item.reveal_deadline
