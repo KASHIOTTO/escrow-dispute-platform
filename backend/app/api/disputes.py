@@ -101,8 +101,8 @@ def _rounds(dispute: Dispute) -> list[schemas.RoundView]:
             reveal_deadline=rnd.reveal_deadline,
             appeal_deadline=rnd.appeal_deadline,
             appealed=bool(rnd.appealed),
-            votes_committed=sum(d.drawn_votes for d in draws if d.committed_at is not None),
-            votes_revealed=sum(d.drawn_votes for d in draws if d.revealed_at is not None),
+            votes_committed=sum(draw.drawn_votes for draw in draws if draw.committed_at is not None),
+            votes_revealed=sum(draw.drawn_votes for draw in draws if draw.revealed_at is not None),
             jurors=[schemas.JurorStatus(
                 juror=d.juror.wallet_address,
                 drawn_votes=d.drawn_votes,

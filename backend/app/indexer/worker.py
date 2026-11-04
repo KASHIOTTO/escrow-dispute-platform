@@ -32,15 +32,20 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from web3 import AsyncHTTPProvider, AsyncWeb3
 
+from web3._utils.events import get_event_data
+
 from app.chain.abi import (
+    ALL_COURT_EVENTS,
     COURT_ABI,
     COURT_EVENTS,
     ESCROW_ABI,
     ESCROW_EVENTS,
+    TOPIC_TO_ABI,
     event_signature,
     phase_name,
     topic0,
 )
+
 
 from app.core.cid import bytes32_to_cid_v0
 from app.core.config import env_float, env_int, env_list, env_str
@@ -231,10 +236,10 @@ class EscrowEventIndexer:
         self.court_addresses = tuple(AsyncWeb3.to_checksum_address(a) for a in court_addresses)
         self.contract = w3.eth.contract(address=self.address, abi=ESCROW_ABI)
         self.court = w3.eth.contract(abi=COURT_ABI)  # decoding only; addresses are matched per log
-        self.escrow_topics = {topic0(entry): name for name, entry in ESCROW_EVENTS.items()}
-        self.court_topics = {topic0(entry): name for name, entry in COURT_EVENTS.items()}
+        self.escrow_topics = {topic0(entry): entry["name"] for entry in ESCROW_EVENTS.values()}
+        self.court_topics = {topic0(entry): entry["name"] for entry in ALL_COURT_EVENTS}
         self.topic_to_event = {**self.escrow_topics, **self.court_topics}
-        self.topics = list(self.escrow_topics) + (list(self.court_topics) if self.court_addresses else [])       
+        self.topics = list(self.escrow_topics) + (list(self.court_topics) if self.court_addresses else [])     
         self.topic0 = AsyncWeb3.to_hex(AsyncWeb3.keccak(text=MILESTONE_SUBMITTED_SIGNATURE))
         self.session_factory = session_factory
         self.cursor = cursor
@@ -309,17 +314,19 @@ class EscrowEventIndexer:
         topic = AsyncWeb3.to_hex(log["topics"][0]).lower()
         source = AsyncWeb3.to_checksum_address(log["address"])
         if source == self.address and topic in self.escrow_topics:
-            name = self.escrow_topics[topic]
-            args = getattr(self.contract.events, name)().process_log(log)["args"]
+            abi_entry = TOPIC_TO_ABI[topic]
+            name = abi_entry["name"]
+            args = get_event_data(self.w3.codec, abi_entry, log)["args"]
             ctx = await self._apply_escrow_event(session, name, args)
             block_time = await self._block_time(int(log["blockNumber"]))
         elif source in self.court_addresses and topic in self.court_topics:
-            name = self.court_topics[topic]
-            args = getattr(self.court.events, name)().process_log(log)["args"]
+            abi_entry = TOPIC_TO_ABI[topic]
+            name = abi_entry["name"]
+            args = get_event_data(self.w3.codec, abi_entry, log)["args"]
             block_time = await self._block_time(int(log["blockNumber"]))
             ctx = await self._apply_court_event(session, source, name, args, final=final, block_time=block_time)
         else:
-            return 0       
+            return 0
         if ctx is None:
             return 0
 
@@ -546,6 +553,7 @@ class EscrowEventIndexer:
             insert(Dispute).values(
                 id=dispute_pk, milestone_id=milestone_pk, chain_id=chain_id, arbitrator_address=arbitrator,
                 arbitrator_dispute_id=onchain_dispute_id, subcourt_id=subcourt if subcourt <= MAX_PG_INT else 0,
+                current_round=0, state="WAITING",
             ).on_conflict_do_nothing()
         )
         return dispute_pk
@@ -554,33 +562,43 @@ class EscrowEventIndexer:
     async def _apply_court_event(self, session: AsyncSession, court: str, name: str, args: Any, *,
                                  final: bool, block_time: datetime | None) -> _Context | None:
         chain_id = await self.chain_id()
-        onchain_dispute_id = int(args["disputeId"])
+        onchain_dispute_id = int(args.get("disputeID", args.get("disputeId", 0)))
         dispute = (await session.execute(
             select(Dispute).where(Dispute.chain_id == chain_id, Dispute.arbitrator_address == court,
                                   Dispute.arbitrator_dispute_id == onchain_dispute_id)
         )).scalar_one_or_none()
+
         if dispute is None:
             if not final:
                 raise _Deferred()
             logger.info("Ignoring %s for dispute %s of %s: not raised through the indexed escrow",
                         name, onchain_dispute_id, court)
             return None
+
         ctx = _Context(dispute_id=dispute.id)
-        round_index = int(args["round"])
+        if "roundIndex" in args:
+            round_index = int(args["roundIndex"])
+        elif "round" in args:
+            round_index = int(args["round"])
+        else:
+            round_index = dispute.current_round
+
+        block_time = block_time or datetime.now(timezone.utc)
 
         if name == "PhaseChanged":
             phase = phase_name(int(args["phase"]))
             deadline = int(args["deadline"])
-            current = (dispute.current_round - 1, PHASE_RANK.get(dispute.state, -1))
+            current = (dispute.current_round, PHASE_RANK.get(dispute.state, -1))
             incoming = (round_index, PHASE_RANK.get(phase, -1))
-            if dispute.state != "RESOLVED" and (phase == "RESOLVED" or incoming >= current):
+            if dispute.state != "RESOLVED" and (dispute.state == "WAITING" or phase == "RESOLVED" or incoming >= current):
                 dispute.state = phase
-                dispute.current_round = max(dispute.current_round, round_index + 1)
+                dispute.current_round = max(dispute.current_round, round_index)
                 dispute.phase_deadline = _deadline_to_datetime(deadline) if phase != "RESOLVED" and deadline else None
             if phase == "APPEAL" and deadline:
                 await session.execute(update(VotingRound).where(
                     VotingRound.dispute_id == dispute.id, VotingRound.round_index == round_index,
                 ).values(appeal_deadline=_deadline_to_datetime(deadline)))
+
         elif name == "RoundStarted":
             values = dict(drawn_juror_count=int(args["jurorCount"]),
                           commit_deadline=_deadline_to_datetime(int(args["commitDeadline"])),
@@ -588,35 +606,119 @@ class EscrowEventIndexer:
             await session.execute(insert(VotingRound).values(
                 dispute_id=dispute.id, round_index=round_index, **values,
             ).on_conflict_do_update(constraint="unique_dispute_round", set_=values))
-            if round_index > 0:  # a new round only starts after the previous ruling was appealed
+            if round_index > 0:
                 await session.execute(update(VotingRound).where(
                     VotingRound.dispute_id == dispute.id, VotingRound.round_index < round_index,
                 ).values(appealed=True))
-            # current_round advances with the round's PhaseChanged, keeping (round, phase) ordering consistent.
-        else:
+
+        elif name == "JurorsDrawn":
+            drawn_jurors = [AsyncWeb3.to_checksum_address(j) for j in args["drawnJurors"]]
+            commit_deadline = _deadline_to_datetime(int(args["commitDeadline"]))
+            reveal_deadline = _deadline_to_datetime(int(args["revealDeadline"]))
+
+            round_values = dict(
+                drawn_juror_count=len(drawn_jurors),
+                commit_deadline=commit_deadline,
+                reveal_deadline=reveal_deadline,
+            )
+            await session.execute(
+                insert(VotingRound).values(
+                    dispute_id=dispute.id, round_index=round_index, **round_values
+                ).on_conflict_do_update(constraint="unique_dispute_round", set_=round_values)
+            )
+
+            juror_counts: dict[str, int] = {}
+            for juror_addr in drawn_jurors:
+                juror_counts[juror_addr] = juror_counts.get(juror_addr, 0) + 1
+                ctx.extra_participants.add(juror_addr)
+
+            for juror_addr, votes in juror_counts.items():
+                juror_id = await self._upsert_user(session, juror_addr)
+                await session.execute(
+                    insert(JurorDraw).values(
+                        dispute_id=dispute.id, round_index=round_index, juror_id=juror_id, drawn_votes=votes
+                    ).on_conflict_do_update(
+                        constraint="unique_round_juror", set_={"drawn_votes": votes}
+                    )
+                )
+
+            dispute.current_round = max(dispute.current_round, round_index)
+            dispute.state = "COMMIT"
+            dispute.phase_deadline = commit_deadline
+
+        elif name in ("VoteCommitted", "VoteRevealed", "JurorDrawn", "JurorSlashed"):
             juror = AsyncWeb3.to_checksum_address(args["juror"])
             juror_id = await self._upsert_user(session, juror)
             ctx.extra_participants.add(juror)
-            block_time = block_time or datetime.now(timezone.utc)
+
             if name == "JurorDrawn":
                 await session.execute(insert(JurorDraw).values(
                     dispute_id=dispute.id, round_index=round_index, juror_id=juror_id, drawn_votes=int(args["votes"]),
                 ).on_conflict_do_update(constraint="unique_round_juror", set_={"drawn_votes": int(args["votes"])}))
-            else:
-                draw = (await session.execute(select(JurorDraw).where(
-                    JurorDraw.dispute_id == dispute.id, JurorDraw.round_index == round_index,
-                    JurorDraw.juror_id == juror_id))).scalar_one_or_none()
-                if draw is None:
-                    logger.warning("%s for juror %s who was not drawn in round %s of dispute %s",
-                                   name, juror, round_index, onchain_dispute_id)
-                    return ctx
-                if name == "VoteCommitted" and draw.committed_at is None:
-                    draw.committed_at = block_time
-                elif name == "VoteRevealed" and draw.revealed_at is None:
-                    draw.revealed_at = block_time
-                    draw.vote_choice = int(args["choice"])
-                elif name == "JurorSlashed":
-                    draw.slashed_amount = int(args["amount"])
+            elif name == "VoteCommitted":
+                await session.execute(
+                    update(JurorDraw)
+                    .where(
+                        JurorDraw.dispute_id == dispute.id,
+                        JurorDraw.round_index == round_index,
+                        JurorDraw.juror_id == juror_id,
+                    )
+                    .values(
+                        committed_at=case(
+                            (JurorDraw.committed_at.is_(None), block_time),
+                            else_=JurorDraw.committed_at,
+                        )
+                    )
+                )
+            elif name == "VoteRevealed":
+                choice = int(args.get("ruling", args.get("choice", 0)))
+                await session.execute(
+                    update(JurorDraw)
+                    .where(
+                        JurorDraw.dispute_id == dispute.id,
+                        JurorDraw.round_index == round_index,
+                        JurorDraw.juror_id == juror_id,
+                    )
+                    .values(
+                        committed_at=case(
+                            (JurorDraw.committed_at.is_(None), block_time),
+                            else_=JurorDraw.committed_at,
+                        ),
+                        revealed_at=case(
+                            (JurorDraw.revealed_at.is_(None), block_time),
+                            else_=JurorDraw.revealed_at,
+                        ),
+                        vote_choice=choice,
+                    )
+                )
+            elif name == "JurorSlashed":
+                await session.execute(
+                    update(JurorDraw)
+                    .where(
+                        JurorDraw.dispute_id == dispute.id,
+                        JurorDraw.round_index == round_index,
+                        JurorDraw.juror_id == juror_id,
+                    )
+                    .values(slashed_amount=int(args["amount"]))
+                )
+
+        elif name == "DisputeAppealed":
+            new_round_index = int(args["newRoundIndex"])
+            dispute.current_round = new_round_index
+            dispute.state = "APPEAL"
+
+            if new_round_index > 0:
+                await session.execute(
+                    update(VotingRound)
+                    .where(VotingRound.dispute_id == dispute.id, VotingRound.round_index == new_round_index - 1)
+                    .values(appealed=True)
+                )
+
+        elif name == "RulingFinalized":
+            dispute.state = "RESOLVED"
+            dispute.winning_ruling = int(args["winningRuling"])
+            dispute.phase_deadline = None
+
         return ctx
 
     @staticmethod
