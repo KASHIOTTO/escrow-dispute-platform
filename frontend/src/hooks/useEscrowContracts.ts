@@ -181,3 +181,26 @@ export function useMilestones(agreementId: bigint | undefined, milestoneCount: b
   )
   return {...query, milestones}
 }
+
+export function useRaiseDispute() {
+  const tx = useEscrowTransaction()
+  const { writeContract } = tx
+  const raiseDispute = useCallback(
+    (agreementId: bigint, milestoneId: bigint, arbitrationFee: bigint) =>
+      writeContract({
+        ...escrow,
+        functionName: 'raiseDispute',
+        args: [agreementId, milestoneId],
+        value: arbitrationFee,
+      }),
+    [writeContract],
+  )
+
+  const disputeId = useMemo(() => {
+    if (!tx.receipt) return undefined
+    const [created] = parseEventLogs({ abi: milestoneEscrowAbi, eventName: 'DisputeRaised', logs: tx.receipt.logs })
+    return created?.args.disputeId
+  }, [tx.receipt])
+
+  return { ...tx, raiseDispute, disputeId }
+}

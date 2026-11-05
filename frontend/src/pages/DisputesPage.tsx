@@ -1,8 +1,18 @@
+import { RaiseDisputeUI } from '../components/RaiseDisputeUI'
+import { ViewDisputeStatus } from '../components/ViewDisputeStatus'
+
 export function DisputesPage() {
     return (
-        <section className="panel">
-            <h2>Disputes</h2>
-            <p className="muted">dispute list</p>
-        </section>
+        <div>
+            <section className="panel">
+                <RaiseDisputeUI/>
+            </section><p/>
+
+            <section className="panel">
+                {/* TODO: Implement viewing dispute status*/}
+                <ViewDisputeStatus/>
+            </section>
+
+        </div>
     )
 }

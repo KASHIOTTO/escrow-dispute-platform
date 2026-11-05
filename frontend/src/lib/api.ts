@@ -10,11 +10,28 @@ export interface SubmissionResponse {
   submitted_at: string
 }
 
+export interface IPFSUploadResponse {
+  cid: string
+  ipfs_url: string
+  gateway_url: string
+  filename: string | null
+  content_type: string | null
+  size_bytes: number | null
+}
+
 export interface DeliverableUpload {
   agreementId: bigint
   milestoneIndex: bigint
   title: string
   description: string
+  file: File
+}
+
+export interface DisputeEvidenceUpload {
+  agreementId: bigint
+  milestoneIndex: bigint
+  // title: string
+  // summary: string
   file: File
 }
 
@@ -31,7 +48,7 @@ function describeError(status: number, body: FastApiError | null): string {
 
 /** Pushes the binary deliverable to the FastAPI IPFS proxy and returns the response plus the bare CID. */
 export async function submitDeliverable(
-  upload: DeliverableUpload, 
+  upload: DeliverableUpload,
   token: string,
 ): Promise<SubmissionResponse & { cid: string }> {
   const [agreementKey, milestoneKey] = await Promise.all([
@@ -46,14 +63,37 @@ export async function submitDeliverable(
 
   const response = await fetch(`${env.apiUrl}/api/v1/agreements/${agreementKey}/milestones/${milestoneKey}/submit`, {
     method: 'POST',
-    headers: authHeaders(token), // only the agreement's contractor may submit (JWT from sign-in with eth) 
+    headers: authHeaders(token),
     body: form, // the browser sets the multipart boundary header
   })
-  if (response.status === 401) clearSession() // expired or revoked: the next attempt signs in again
+  if (response.status === 401) clearSession()
   const body = (await response.json().catch(() => null)) as (SubmissionResponse & FastApiError) | null
   if (!response.ok || !body) throw new Error(describeError(response.status, body))
 
   const prefix = 'ipfs://'
   if (!body.ipfs_metadata_url?.startsWith(prefix)) throw new Error('API response did not include an ipfs:// URL')
   return { ...body, cid: body.ipfs_metadata_url.slice(prefix.length) }
+}
+
+export async function uploadDisputeEvidence(
+  upload: DisputeEvidenceUpload,
+  token: string
+): Promise<IPFSUploadResponse> {
+  const form = new FormData()
+  form.append('file', upload.file, upload.file.name)
+  // form.append('submission_title', upload.title)
+  // form.append('evidence_summary', upload.summary)
+
+  const response = await fetch(`${env.apiUrl}/api/v1/ipfs/upload`, {
+    method: 'POST',
+    headers: authHeaders(token),
+    body: form,
+  })
+  if (response.status === 401) clearSession()
+  const body = (await response.json().catch(() => null)) as (IPFSUploadResponse & FastApiError) | null
+  if (!response.ok || !body) throw new Error(describeError(response.status, body))
+  if (!body.cid || body.ipfs_url !== `ipfs://${body.cid}`) {
+    throw new Error('IPFS upload response did not include a valid CID and ipfs:// URL')
+  }
+  return body
 }
