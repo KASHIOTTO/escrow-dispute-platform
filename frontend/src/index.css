@@ -80,3 +80,7 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 .timeline__item--approved::before, .timeline__item--resolved::before { background: #16a34a; }
 .timeline__item--disputed::before { background: #dc2626; }
 .timeline__head { display: flex; gap: 0.5rem; align-items: center; }
+
+.panel ul:not(:empty) + .dashboard-empty {
+  display: none;
+}
