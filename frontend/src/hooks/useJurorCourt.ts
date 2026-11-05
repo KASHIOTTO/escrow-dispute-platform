@@ -181,7 +181,7 @@ export function useVoteStatus(disputeId: bigint, round: bigint, juror?: Address)
         retry: 2,
         queryFn: async () => {
             const base = {address: env.courtAddress, abi: jurorCourtAbi, fromBlock: env.courtFromBlock ?? ('earliest' as const)}
-            const args = {disputeId: disputeId, roundIndex: round, juror: juror!}
+            const args = {disputeID: disputeId, roundIndex: round, juror: juror!}
             const [committed, revealed] = await Promise.all([
                 client!.getContractEvents({...base, eventName: 'VoteCommitted', args}),
                 client!.getContractEvents({...base, eventName: 'VoteRevealed', args})
@@ -194,6 +194,7 @@ export function useVoteStatus(disputeId: bigint, round: bigint, juror?: Address)
 export interface SavedVote {
     ruling: number
     salt: Hex
+    revealed?: boolean
 }
 
 const voteKey = (disputeId: bigint, round: bigint, juror: Address) => `court:${env.courtAddress}:${disputeId}:${round}:${juror.toLowerCase()}`

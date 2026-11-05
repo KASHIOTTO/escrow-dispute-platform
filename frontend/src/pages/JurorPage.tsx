@@ -87,10 +87,37 @@ function CaseCard({ c, address, actions }: { c: JurorCase; address: Address; act
     const statusUnknown = !status
     const [choice, setChoice] = useState(1)
     const busy = actions.isPending || actions.isConfirming
-    const committed = status?.committed ?? false
-    const revealedRuling = status?.revealedRuling
-    const saved = loadSavedVote(c.id, c.round, address)
+    const [saved, setSaved] = useState(
+        () => loadSavedVote(c.id, c.round, address)
+    )
+    const [revealSubmitted, setRevealSubmitted] = useState(false)
 
+    const committed = status?.committed ?? false
+
+    const revealedRuling =
+        status?.revealedRuling ??
+        (saved?.revealed ? BigInt(saved.ruling) : undefined)
+
+    useEffect(() => {
+        if (revealSubmitted && actions.isSuccess && saved) {
+            const updated = {
+                ...saved,
+                revealed: true
+            }
+
+            saveVote(c.id, c.round, address, updated)
+            setSaved(updated)
+            setRevealSubmitted(false)
+        }
+    }, [
+        revealSubmitted,
+        actions.isSuccess,
+        saved,
+        c.id,
+        c.round,
+        address
+    ])
+ 
     async function onCommit() {
         const salt = newSalt()
         const hash = await computeCommitHash(c.id, c.round, address, BigInt(choice), salt)
@@ -123,7 +150,7 @@ function CaseCard({ c, address, actions }: { c: JurorCase; address: Address; act
                     VITE_COURT_DEPLOY_BLOCK so event lookups do not start at block 0.
                 </p>
             )}
-
+            
             {c.phase === 'Commit' &&
                 (statusUnknown ? (
                     <p className="muted">Checking whether you have already committed…</p>
@@ -160,7 +187,17 @@ function CaseCard({ c, address, actions }: { c: JurorCase; address: Address; act
                 ) : !statusUnknown && !committed ? (
                     <p className="status status--error">You did not commit a vote this round, so you will be slashed.</p>
                 ) : saved ? (
-                    <button type="button" disabled={busy} onClick={() => actions.reveal(c.id, BigInt(saved.ruling), saved.salt)}>
+                    <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => {
+                            actions.reset()
+                            setRevealSubmitted(true)
+                            actions.reveal(
+                                c.id,
+                                BigInt(saved.ruling),
+                                saved.salt
+                            )}}>
                         Reveal vote ({RULING_LABELS[saved.ruling]})
                     </button>
                 ) : (
