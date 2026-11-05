@@ -1,6 +1,6 @@
 import { env } from '../config/env'
 import { authHeaders, clearSession } from './auth'
-import { agreementUuid, milestoneUuid } from './ids'
+import { agreementUuid, disputeUuid, milestoneUuid } from './ids'
 
 /** Response body of POST /api/v1/agreements/{agreement_id}/milestones/{milestone_id}/submit (201). */
 export interface SubmissionResponse {
@@ -30,9 +30,34 @@ export interface DeliverableUpload {
 export interface DisputeEvidenceUpload {
   agreementId: bigint
   milestoneIndex: bigint
-  // title: string
-  // summary: string
   file: File
+}
+
+export interface DisputeEvidence {
+  id: string
+  title: string
+  description: string
+  file_cid: string
+  ipfs_evidence_url: string
+  evidence_json_cid: string | null
+  submitted_by: string
+  submitter_role: 'client' | 'contractor' | 'other'
+  submitted_at: string | null
+}
+
+export interface DisputeEvidenceSubmissionResponse {
+  evidence_id: string
+  dispute_id: string
+  ipfs_evidence_url: string
+  timestamp: string
+  erc1497_evidence_url: string | null
+}
+
+export interface DisputeDetail {
+  state: string
+  current_round: number
+  phase_deadline: string | null
+  winning_ruling: number | null
 }
 
 type FastApiError = { detail?: string | Array<{ loc?: unknown[]; msg?: string }> }
@@ -95,5 +120,84 @@ export async function uploadDisputeEvidence(
   if (!body.cid || body.ipfs_url !== `ipfs://${body.cid}`) {
     throw new Error('IPFS upload response did not include a valid CID and ipfs:// URL')
   }
+  return body
+}
+
+export async function getDisputeEvidence(
+  chainId: number,
+  arbitratorAddress: string,
+  arbitratorDisputeId: bigint,
+  token: string,
+): Promise<DisputeEvidence[]> {
+  const backendDisputeId = await disputeUuid(chainId, arbitratorAddress, arbitratorDisputeId)
+  const response = await fetch(`${env.apiUrl}/api/v1/disputes/${backendDisputeId}/evidence`, {
+    headers: authHeaders(token),
+  })
+  if (response.status === 401) clearSession()
+  const body = (await response.json().catch(() => null)) as (DisputeEvidence[] & FastApiError) | null
+  if (!response.ok || !body) throw new Error(describeError(response.status, body))
+  return body
+}
+
+export async function getDisputeDetail(
+  chainId: number,
+  arbitratorAddress: string,
+  arbitratorDisputeId: bigint,
+  token: string,
+): Promise<DisputeDetail> {
+  const backendDisputeId = await disputeUuid(chainId, arbitratorAddress, arbitratorDisputeId)
+  const response = await fetch(`${env.apiUrl}/api/v1/disputes/${backendDisputeId}`, {
+    headers: authHeaders(token),
+  })
+  if (response.status === 401) clearSession()
+  const body = (await response.json().catch(() => null)) as (DisputeDetail & FastApiError) | null
+  if (!response.ok || !body) throw new Error(describeError(response.status, body))
+  return body
+}
+
+export async function registerDisputeEvidence(
+  chainId: number,
+  arbitratorAddress: string,
+  arbitratorDisputeId: bigint,
+  evidence: { title: string; summary: string; fileCid: string },
+  token: string,
+): Promise<DisputeEvidenceSubmissionResponse> {
+  const backendDisputeId = await disputeUuid(chainId, arbitratorAddress, arbitratorDisputeId)
+  const endpoint = `${env.apiUrl}/api/v1/disputes/${backendDisputeId}/evidence`
+
+  // The escrow transaction can confirm before its DisputeRaised event reaches the API indexer.
+  let indexed = false
+  for (let attempt = 0; attempt < 30; attempt += 1) {
+    const response = await fetch(endpoint, { headers: authHeaders(token) })
+    if (response.status === 401) {
+      clearSession()
+      throw new Error('Your session expired. Sign in again before submitting evidence.')
+    }
+    if (response.ok) {
+      indexed = true
+      break
+    }
+    if (response.status !== 404) {
+      const body = (await response.json().catch(() => null)) as FastApiError | null
+      throw new Error(describeError(response.status, body))
+    }
+    await new Promise((resolve) => setTimeout(resolve, 500))
+  }
+  if (!indexed) {
+    throw new Error('The dispute is not indexed yet. Please try submitting the evidence again shortly.')
+  }
+
+  const response = await fetch(endpoint, {
+    method: 'POST',
+    headers: { ...authHeaders(token), 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      evidence_title: evidence.title,
+      evidence_summary: evidence.summary,
+      file_cid: evidence.fileCid,
+    }),
+  })
+  if (response.status === 401) clearSession()
+  const body = (await response.json().catch(() => null)) as (DisputeEvidenceSubmissionResponse & FastApiError) | null
+  if (!response.ok || !body) throw new Error(describeError(response.status, body))
   return body
 }

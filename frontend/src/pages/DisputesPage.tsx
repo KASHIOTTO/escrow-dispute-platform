@@ -1,18 +1,21 @@
+import { useCallback, useState } from 'react'
+import { AppealDisputeUI } from '../components/AppealDisputeUI'
 import { RaiseDisputeUI } from '../components/RaiseDisputeUI'
-import { ViewDisputeStatus } from '../components/ViewDisputeStatus'
+import { ViewDisputeList } from '../components/ViewDisputeList'
 
 export function DisputesPage() {
+    const [disputeListVersion, setDisputeListVersion] = useState(0)
+    const refreshDisputes = useCallback(() => {
+        setDisputeListVersion((version) => version + 1)
+    }, [])
+
     return (
         <div>
+            <RaiseDisputeUI onDisputeRaised={refreshDisputes}/><p/>
+            <AppealDisputeUI/><p/>
             <section className="panel">
-                <RaiseDisputeUI/>
-            </section><p/>
-
-            <section className="panel">
-                {/* TODO: Implement viewing dispute status*/}
-                <ViewDisputeStatus/>
+                <ViewDisputeList refreshKey={disputeListVersion}/>
             </section>
-
         </div>
     )
 }

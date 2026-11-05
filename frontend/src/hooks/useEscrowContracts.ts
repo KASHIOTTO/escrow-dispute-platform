@@ -1,6 +1,6 @@
-import { useCallback, useMemo } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { parseEventLogs, type Address, type Hex } from 'viem'
-import { useReadContract, useReadContracts, useWaitForTransactionReceipt, useWriteContract } from 'wagmi'
+import { usePublicClient, useReadContract, useReadContracts, useWaitForTransactionReceipt, useWriteContract } from 'wagmi'
 import { milestoneEscrowAbi } from '../abis/MilestoneEscrow'
 import { env } from '../config/env'
 
@@ -203,4 +203,91 @@ export function useRaiseDispute() {
   }, [tx.receipt])
 
   return { ...tx, raiseDispute, disputeId }
+}
+
+export function useDispute(disputeId: bigint | undefined) {
+  const enabled = disputeId !== undefined
+  const agreementQuery = useReadContract({
+    ...escrow,
+    functionName: 'disputeIdToAgreementId',
+    args: enabled ? [disputeId] : undefined,
+    query: {enabled},
+  })
+  const milestoneQuery = useReadContract({
+    ...escrow,
+    functionName: 'disputeIdToMilestoneId',
+    args: enabled ? [disputeId] : undefined,
+    query: {enabled},
+  })
+  const agreementId = agreementQuery.data
+  const milestoneId = milestoneQuery.data
+
+  return {
+    agreementId,
+    milestoneId,
+    isLoading: enabled && (agreementQuery.isLoading || milestoneQuery.isLoading),
+    error: agreementQuery.error ?? milestoneQuery.error,
+    isNotFound: agreementId === 0n,
+  }
+}
+
+export function useAllDisputes(refreshKey = 0) {
+  const publicClient = usePublicClient({ chainId: env.chain.id })
+  const [disputes, setDisputes] = useState<
+    { agreementId: bigint; milestoneId: bigint; disputeId: bigint }[]
+  >([])
+  const [isLoading, setIsLoading] = useState(true)
+  const [error, setError] = useState<Error | null>(null)
+
+  useEffect(() => {
+    if (!publicClient) {
+      setIsLoading(false)
+      return
+    }
+
+    let cancelled = false
+
+    async function loadDisputes() {
+      setIsLoading(true)
+      setError(null)
+
+      try {
+        const logs = await publicClient.getLogs({
+          address: env.escrowAddress,
+          fromBlock: 0n, // Fine for local Anvil; see note below for public chains.
+          toBlock: 'latest',
+        })
+
+        const parsed = parseEventLogs({
+          abi: milestoneEscrowAbi,
+          eventName: 'DisputeRaised',
+          logs,
+        })
+
+        if (!cancelled) {
+          setDisputes(
+            parsed.map(({ args }) => ({
+              agreementId: args.agreementId,
+              milestoneId: args.milestoneId,
+              disputeId: args.disputeId,
+            })),
+          )
+        }
+      } catch (cause) {
+        if (!cancelled) {
+          setError(cause instanceof Error ? cause : new Error(String(cause)))
+        }
+      } finally {
+        if (!cancelled) setIsLoading(false)
+      }
+    }
+
+    void loadDisputes()
+
+    return () => {
+      cancelled = true
+    }
+  }, [publicClient, refreshKey])
+
+  return { disputes, isLoading, error }
 }
