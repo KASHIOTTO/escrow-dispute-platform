@@ -36,6 +36,13 @@ TOPIC_MILESTONE_FUNDED = AsyncWeb3.to_hex(AsyncWeb3.keccak(text="MilestoneFunded
 TOPIC_MILESTONE_APPROVED = AsyncWeb3.to_hex(AsyncWeb3.keccak(text="MilestoneApproved(uint256,uint256,uint256)"))
 TOPIC_MILESTONE_REFUNDED = AsyncWeb3.to_hex(AsyncWeb3.keccak(text="MilestoneRefunded(uint256,uint256,uint256)"))
 
+#Dispute testing for worker
+COURT = "0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512"
+JUROR = "0x90F79bf6EB2c4f870365E785982E1f101E93b906"
+TOPIC_DISPUTE_RAISED = AsyncWeb3.to_hex(AsyncWeb3.keccak(text="DisputeRaised(uint256,uint256,uint256)"))
+TOPIC_JURORS_DRAWN = AsyncWeb3.to_hex(AsyncWeb3.keccak(text="JurorsDrawn(uint256,uint256,address[],uint256,uint256)"))
+TOPIC_VOTE_COMMITTED = AsyncWeb3.to_hex(AsyncWeb3.keccak(text="VoteCommitted(uint256,uint256,address,bytes32)"))
+
 # ---------------------------------------------------------------- pure helpers
 def test_base58_matches_reference_vector():
     assert b58encode(b"Hello World!") == "2NEpo7TZRRrLZSi2U"
@@ -492,3 +499,101 @@ async def test_milestones_in_one_agreement_are_independent(env):
     assert (first.milestone_index, first.state, int(first.amount_wei)) == (1, "REFUNDED", AMOUNT)
     assert (second.milestone_index, second.state, int(second.amount_wei)) == (2, "APPROVED", 2 * AMOUNT)
     assert await count(env, Agreement) == 1
+
+
+# Dispute and Juror Court testing
+@requires_db
+async def test_deferred_court_events_cascade_in_same_batch(env):
+    """Verifies that if an earlier court event is deferred, subsequent court events in the same batch
+    are also deferred until the dispute and draw rows are fully indexed.
+    """
+    chain = env.chain
+    # Fix: pass arbitrator=COURT so the dispute matches the court address used by court logs
+    agreement_id = chain.create_agreement(arbitrator=COURT)
+    chain.fund(agreement_id, 1, AMOUNT, DEADLINE)
+    chain.submit(agreement_id, 1, DIGEST)
+
+    # 1. First sync up to agreement submission
+    indexer = EscrowEventIndexer(
+        env.w3, ESCROW, env.factory, MemoryCursorStore(), court_addresses=[COURT]
+    )
+    await indexer.poll_once()
+
+    # 2. Append logs in block 5 in out-of-order sequence within the batch:
+    #    Log 0 (Court):  JurorsDrawn (Dispute #1 row does not exist in DB yet)
+    #    Log 1 (Escrow): DisputeRaised (Creates Dispute #1 in DB)
+    #    Log 2 (Court):  VoteCommitted (Dispute #1 now exists, but JurorDraw row doesn't until JurorsDrawn replays)
+    block = 5
+    dispute_id = 1
+    round_index = 0
+    commit_dl = DEADLINE
+    reveal_dl = DEADLINE + 300
+    commit_hash = bytes(range(32))
+
+    # Log 0: JurorsDrawn
+    data_drawn = encode(["address[]", "uint256", "uint256"], [[AsyncWeb3.to_checksum_address(JUROR)], commit_dl, reveal_dl])
+    chain.logs.append({
+        "address": COURT,
+        "topics": [
+            TOPIC_JURORS_DRAWN,
+            "0x" + dispute_id.to_bytes(32, "big").hex(),
+            "0x" + round_index.to_bytes(32, "big").hex(),
+        ],
+        "data": "0x" + data_drawn.hex(),
+        "blockNumber": hex(block),
+        "blockHash": "0x" + f"{block:064x}",
+        "transactionHash": "0x" + f"{block * 100 + 1:064x}",
+        "transactionIndex": "0x0",
+        "logIndex": "0x0",
+        "removed": False,
+    })
+
+    # Log 1: DisputeRaised
+    data_raised = encode(["uint256"], [dispute_id])
+    chain.logs.append({
+        "address": ESCROW,
+        "topics": [
+            TOPIC_DISPUTE_RAISED,
+            "0x" + agreement_id.to_bytes(32, "big").hex(),
+            "0x" + (1).to_bytes(32, "big").hex(),  # milestoneId = 1
+        ],
+        "data": "0x" + data_raised.hex(),
+        "blockNumber": hex(block),
+        "blockHash": "0x" + f"{block:064x}",
+        "transactionHash": "0x" + f"{block * 100 + 2:064x}",
+        "transactionIndex": "0x0",
+        "logIndex": "0x1",
+        "removed": False,
+    })
+
+    # Log 2: VoteCommitted
+    juror_topic = "0x000000000000000000000000" + JUROR[2:].lower()
+    data_commit = encode(["bytes32"], [commit_hash])
+    chain.logs.append({
+        "address": COURT,
+        "topics": [
+            TOPIC_VOTE_COMMITTED,
+            "0x" + dispute_id.to_bytes(32, "big").hex(),
+            "0x" + round_index.to_bytes(32, "big").hex(),
+            juror_topic,
+        ],
+        "data": "0x" + data_commit.hex(),
+        "blockNumber": hex(block),
+        "blockHash": "0x" + f"{block:064x}",
+        "transactionHash": "0x" + f"{block * 100 + 3:064x}",
+        "transactionIndex": "0x0",
+        "logIndex": "0x2",
+        "removed": False,
+    })
+
+    chain.head = block
+
+    # Execute poll_once on the batch containing logs 0, 1, 2
+    synced = await indexer.poll_once()
+    assert synced == 3
+
+    # Verify that VoteCommitted was not lost: committed_at must be populated on the JurorDraw row
+    async with env.factory() as session:
+        from app.db.models import JurorDraw
+        draw = (await session.execute(select(JurorDraw))).scalar_one()
+        assert draw.committed_at is not None
