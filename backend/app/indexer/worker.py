@@ -274,9 +274,10 @@ class EscrowEventIndexer:
                 # One transaction per block range: the cursor only advances after the rows commit.
                 async with self.session_factory() as session, session.begin():
                     deferred = []
+                    deferred_disputes: set[tuple[str, int]] = set()
                     for log in sorted(logs, key=lambda item: (item["blockNumber"], item["logIndex"])):
                         try:
-                            synced += await self._index_log(session, log, notifications)
+                            synced += await self._index_log(session, log, notifications, deferred_disputes=deferred_disputes)
                         except _Deferred:
                             deferred.append(log)
                     for log in deferred:
@@ -309,8 +310,7 @@ class EscrowEventIndexer:
         """Apply one log to the database. Returns 1 if the event was handled, 0 if skipped."""
         return await self._index_log(session, log, [], final=True)
 
-    async def _index_log(self, session: AsyncSession, log: Any, notifications: list[dict[str, Any]],
-                         *, final: bool = False) -> int:
+    async def _index_log(self, session: AsyncSession, log: Any, notifications: list[dict[str, Any]], *, final: bool = False, deferred_disputes: set[tuple[str, int]] | None = None) -> int:
         topic = AsyncWeb3.to_hex(log["topics"][0]).lower()
         source = AsyncWeb3.to_checksum_address(log["address"])
         if source == self.address and topic in self.escrow_topics:
@@ -324,7 +324,9 @@ class EscrowEventIndexer:
             name = abi_entry["name"]
             args = get_event_data(self.w3.codec, abi_entry, log)["args"]
             block_time = await self._block_time(int(log["blockNumber"]))
-            ctx = await self._apply_court_event(session, source, name, args, final=final, block_time=block_time)
+            ctx = await self._apply_court_event(
+                session, source, name, args, final=final, block_time=block_time, deferred_disputes=deferred_disputes
+            )
         else:
             return 0
         if ctx is None:
@@ -538,8 +540,7 @@ class EscrowEventIndexer:
         await session.execute(stmt)
         return milestone_pk
 
-    async def _create_dispute(self, session: AsyncSession, chain_id: int, agreement_pk: uuid.UUID,
-                              agreement_onchain_id: int, milestone_pk: uuid.UUID, onchain_dispute_id: int) -> uuid.UUID:
+    async def _create_dispute(self, session: AsyncSession, chain_id: int, agreement_pk: uuid.UUID, agreement_onchain_id: int, milestone_pk: uuid.UUID, onchain_dispute_id: int) -> uuid.UUID:
         agreement = await session.get(Agreement, agreement_pk)
         arbitrator = agreement.arbitrator_address if agreement is not None else None
         _client, _contractor, chain_arbitrator, extra_data, *_ = await self.contract.functions.agreements(
@@ -559,10 +560,16 @@ class EscrowEventIndexer:
         return dispute_pk
 
     # -------------------------------------------------------------------------------------------- court events
-    async def _apply_court_event(self, session: AsyncSession, court: str, name: str, args: Any, *,
-                                 final: bool, block_time: datetime | None) -> _Context | None:
+    async def _apply_court_event(self, session: AsyncSession, court: str, name: str, args: Any, *, 
+    final: bool, block_time: datetime | None, deferred_disputes: set[tuple[str, int]] | None = None) -> _Context | None:
         chain_id = await self.chain_id()
         onchain_dispute_id = int(args.get("disputeID", args.get("disputeId", 0)))
+        dispute_key = (court, onchain_dispute_id)
+
+        # Defer any subsequent event if an earlier event for this dispute was already deferred
+        if not final and deferred_disputes is not None and dispute_key in deferred_disputes:
+            raise _Deferred()
+
         dispute = (await session.execute(
             select(Dispute).where(Dispute.chain_id == chain_id, Dispute.arbitrator_address == court,
                                   Dispute.arbitrator_dispute_id == onchain_dispute_id)
@@ -570,6 +577,8 @@ class EscrowEventIndexer:
 
         if dispute is None:
             if not final:
+                if deferred_disputes is not None:
+                    deferred_disputes.add(dispute_key)
                 raise _Deferred()
             logger.info("Ignoring %s for dispute %s of %s: not raised through the indexed escrow",
                         name, onchain_dispute_id, court)
