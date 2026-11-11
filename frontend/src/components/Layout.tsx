@@ -75,7 +75,9 @@ function AccountMenu({ onSwitch }: { onSwitch: () => void }) {
   const ref = useOutsideClose(open, () => setOpen(false))
   const navigate = useNavigate()
   const location = useLocation()
-  useEffect(() => setOpen(false), [location.pathname])
+  useEffect(() => {
+    setOpen(false)
+  }, [location.pathname])
   if (!user) return null
   return (
     <div className="menu-anchor" ref={ref}>
@@ -143,7 +145,10 @@ export default function Layout({ children }: { children: ReactNode }) {
   const { data: categories } = useApi('/categories')
   useLiveUpdates((notification) => toast(`${notification.title}${notification.body ? `: ${notification.body}` : ''}`, 'info', notification.link))
   const location = useLocation()
-  useEffect(() => window.scrollTo(0, 0), [location.pathname])
+  // Braces matter: newer browsers return a Promise from scrollTo, and an effect must return a function or nothing.
+  useEffect(() => {
+    window.scrollTo(0, 0)
+  }, [location.pathname])
 
   return (
     <div className="app">
