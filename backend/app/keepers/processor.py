@@ -18,7 +18,6 @@ from app.keepers.tx import TxSender, revert_reason, reverted_without_data
 
 logger = logging.getLogger("escrow.keepers")
 
-DEFAULT_SETTLEMENT_SELECTOR = AsyncWeb3.keccak(text="executeDefaultSettlement(uint256)")[:4]
 SLASH_SELECTOR = AsyncWeb3.keccak(text="slashUnrevealedJurors(uint256)")[:4]
 
 
@@ -32,6 +31,7 @@ class KeeperProcessor:
         self.handlers = {
             jobs.PHASE_TRANSITION: self.phase_transition,
             jobs.SLASH_UNREVEALED: self.slash_unrevealed,
+            jobs.EXECUTE_RULING: self.execute_ruling,
             jobs.DEFAULT_SETTLEMENT: self.default_settlement,
         }
 
@@ -73,23 +73,48 @@ class KeeperProcessor:
 
     # ------------------------------------------------------------------------------------- dispute phases
     async def phase_transition(self, job: Job, token: str, data: dict[str, Any]) -> dict[str, Any]:
+        """Announce the phase that starts at `deadline`. JurorCourt derives phases from the clock, so this does not
+        gate anything; it emits PhaseChanged (which the indexer and the UI follow) and, when the reveal phase ends,
+        slashes the jurors who did not reveal."""
         court = self._court(data["court"])
         dispute_id = int(data["dispute_id"])
-        phase_value, round_now, deadline_now = await court.functions.currentPhase(dispute_id).call()
-        phase_now = phase_name(phase_value)
-        if phase_now == "RESOLVED":
+        phase_value, round_now, _deadline = await court.functions.currentPhase(dispute_id).call()
+        if phase_name(phase_value) == "RESOLVED":
             return {"status": "already_resolved"}
-        if (phase_now, int(round_now)) != (data["phase"], int(data["round"])):
-            return {"status": "stale", "current_phase": phase_now, "current_round": int(round_now)}
-        await self._wait_for_deadline(job, token, int(deadline_now))
+        if int(round_now) != int(data["round"]):
+            return {"status": "stale", "current_round": int(round_now)}  # appealed: the new round has its own jobs
+        await self._wait_for_deadline(job, token, int(data["deadline"]))
+        fn = court.functions.executePhaseTransition(dispute_id)
         try:
-            sent = await self.sender.send(court.functions.executePhaseTransition(dispute_id))
+            await self.sender.simulate(fn)
         except ContractLogicError as error:
-            phase_after, round_after, _ = await court.functions.currentPhase(dispute_id).call()
-            if (phase_name(phase_after), int(round_after)) != (phase_now, int(round_now)):
-                return {"status": "stale", "current_phase": phase_name(phase_after)}  # someone else advanced it
-            raise RuntimeError(f"executePhaseTransition reverted: {revert_reason(error)}") from error  # retry
-        return {"status": "executed", "from_phase": phase_now, "round": int(round_now), **sent.as_dict()}
+            reason = revert_reason(error)
+            if "No phase change" in reason or "already closed" in reason:
+                return {"status": "stale", "reason": reason}  # someone else announced it first
+            raise RuntimeError(f"executePhaseTransition reverted: {reason}") from error  # retry
+        sent = await self.sender.send(fn)
+        return {"status": "executed", "ended_phase": data["phase"], "round": int(round_now), **sent.as_dict()}
+
+    async def execute_ruling(self, job: Job, token: str, data: dict[str, Any]) -> dict[str, Any]:
+        """Deliver the final ruling once the last round's appeal window has closed."""
+        court = self._court(data["court"])
+        dispute_id = int(data["dispute_id"])
+        _arbitrable, _choices, round_now, _ruling, closed = await court.functions.getDispute(dispute_id).call()
+        if closed:
+            return {"status": "already_resolved"}
+        if int(round_now) != int(data["round"]):
+            return {"status": "stale", "current_round": int(round_now)}  # appealed during the window
+        await self._wait_for_deadline(job, token, int(data["deadline"]))
+        fn = court.functions.executeRuling(dispute_id)
+        try:
+            await self.sender.simulate(fn)
+        except ContractLogicError as error:
+            reason = revert_reason(error)
+            if "already closed" in reason:
+                return {"status": "already_resolved"}
+            raise RuntimeError(f"executeRuling reverted: {reason}") from error  # retry with backoff
+        sent = await self.sender.send(fn)
+        return {"status": "executed", "round": int(round_now), **sent.as_dict()}
 
     async def slash_unrevealed(self, job: Job, token: str, data: dict[str, Any]) -> dict[str, Any]:
         await self._wait_for_deadline(job, token, int(data["deadline"]))
@@ -107,17 +132,18 @@ class KeeperProcessor:
 
     # --------------------------------------------------------------------------------- milestone deadlines
     async def default_settlement(self, job: Job, token: str, data: dict[str, Any]) -> dict[str, Any]:
+        """Refund an undelivered milestone at its deadline, or release a delivered one when the review period ends."""
         escrow = self._escrow(data["escrow"])
         agreement_id, milestone_id = int(data["agreement_id"]), int(data["milestone_id"])
-        _amount, deadline, state_value, *_ = await escrow.functions.getMilestone(agreement_id, milestone_id).call()
+        _amount, _deadline, state_value, *_ = await escrow.functions.getMilestone(agreement_id, milestone_id).call()
         state = ESCROW_MILESTONE_STATES[state_value] if state_value < len(ESCROW_MILESTONE_STATES) else str(state_value)
         if state not in ("DEPOSITED", "SUBMITTED"):
             return {"status": "stale", "state": state}
-        await self._wait_for_deadline(job, token, int(deadline))
-        if not await self.sender.has_function(data["escrow"], DEFAULT_SETTLEMENT_SELECTOR):
-            logger.warning("Escrow %s has no executeDefaultSettlement(uint256); milestone %s/%s left to the parties",
-                           data["escrow"], agreement_id, milestone_id)
-            return {"status": "unsupported", "state": state}
+        settle_at = int(await escrow.functions.settlementTime(agreement_id, milestone_id).call())
+        if settle_at > int(data["deadline"]):
+            # Delivered, re-delivered or extended since this job was scheduled: a later job owns the new deadline.
+            return {"status": "superseded", "state": state, "settle_at": settle_at}
+        await self._wait_for_deadline(job, token, settle_at)
         fn = escrow.functions.executeDefaultSettlement(agreement_id)
         try:
             await self.sender.simulate(fn)

@@ -1,5 +1,6 @@
 """Shared FastAPI dependencies: database sessions and route protection."""
 from __future__ import annotations
+from datetime import datetime, timedelta, timezone
 from typing import Annotated, AsyncIterator
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -10,6 +11,7 @@ from app.core.config import env_str
 from app.db.models import User
 from app.db.session import get_session_factory
 
+LAST_SEEN_RESOLUTION = timedelta(minutes=2)
 bearer_scheme = HTTPBearer(auto_error=False, description="JWT from POST /api/v1/auth/verify")
 
 
@@ -50,7 +52,32 @@ async def get_current_user(principal: CurrentPrincipal, db: DbSession) -> User:
     user = await db.get(User, principal.user_id)
     if user is None or user.wallet_address != principal.address:
         raise _unauthorized("Account no longer exists; sign in again")
+    now = datetime.now(timezone.utc)
+    if user.last_seen_at is None or now - user.last_seen_at > LAST_SEEN_RESOLUTION:
+        user.last_seen_at = now  # coarse "online" marker: at most one write every few minutes per user
+        await db.commit()
     return user
 
 
 CurrentUser = Annotated[User, Depends(get_current_user)]
+
+
+async def get_optional_user(
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
+    store: Annotated[AuthStore, Depends(get_auth_store)],
+    db: DbSession,
+) -> User | None:
+    """For public pages that show a little more to signed-in users (e.g. saved listings). Never raises."""
+    if credentials is None or credentials.scheme.lower() != "bearer":
+        return None
+    try:
+        principal = decode_access_token(credentials.credentials)
+    except TokenError:
+        return None
+    if await store.is_revoked(principal.jti):
+        return None
+    user = await db.get(User, principal.user_id)
+    return user if user is not None and user.wallet_address == principal.address else None
+
+
+OptionalUser = Annotated[User | None, Depends(get_optional_user)]

@@ -225,7 +225,8 @@ async def test_notifications_carry_participants_and_failures_do_not_block_indexi
 
     by_event = {}
     for message in court_env.publisher.messages:
-        by_event.setdefault(message["event"], message)
+        if message["type"] == "chain_event":  # notifications and chat pushes travel on the same channel
+            by_event.setdefault(message["event"], message)
 
     assert set(by_event["MilestoneFunded"]["participants"]) == {CLIENT, CONTRACTOR}
     assert set(by_event["JurorsDrawn"]["participants"]) == {CLIENT, CONTRACTOR, AsyncWeb3.to_checksum_address(JUROR_A)}
@@ -233,3 +234,26 @@ async def test_notifications_carry_participants_and_failures_do_not_block_indexi
     broken = court_env.make(publisher=RecordingPublisher(fail=True))
     chain.commit_vote(1, 1, JUROR_A, block=12)
     assert await broken.poll_once() > 0
+
+async def test_catch_up_does_not_reopen_a_resolved_dispute(court_env):
+    """JurorCourt draws round 0 inside createDispute, so its logs precede the escrow's DisputeRaised and are
+    retried at the end of the batch. Indexing the whole lifecycle in one batch must still end RESOLVED."""
+    chain = court_env.chain
+    agreement_id = _setup_submitted(chain)
+    blk = 10
+    jurors = [AsyncWeb3.to_checksum_address(j) for j in (JUROR_A, JUROR_B, JUROR_C)]
+    chain.log(COURT, "DisputeCreated", [_word(1), _addr(ESCROW)], encode(["uint256"], [10**16]), block=blk)
+    chain.log(COURT, "JurorsDrawn", [_word(1), _word(0)],
+              encode(["address[]", "uint256", "uint256"], [jurors, DEADLINE + 10, DEADLINE + 20]), block=blk)
+    chain.log(ESCROW, "DisputeRaised", [_word(agreement_id), _word(1)], encode(["uint256"], [1]), block=blk)
+    chain.appeal(1, new_round_index=1, block=12)
+    chain.draw_jurors(1, 1, [JUROR_A, JUROR_B, JUROR_C], commit=DEADLINE + 40, reveal=DEADLINE + 50, block=12)
+    chain.rule(agreement_id, 1, dispute_id=1, ruling=2)
+
+    await court_env.make().poll_once()
+
+    dispute = await _dispute(court_env)
+    assert (dispute.state, dispute.current_round, dispute.winning_ruling) == ("RESOLVED", 1, 2)
+    async with court_env.factory() as session:
+        rounds = (await session.execute(select(VotingRound).order_by(VotingRound.round_index))).scalars().all()
+    assert [(r.round_index, r.appealed) for r in rounds] == [(0, True), (1, False)]

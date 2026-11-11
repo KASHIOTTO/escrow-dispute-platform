@@ -8,10 +8,14 @@ juror draws, commits, reveals, slashing) into PostgreSQL. Every indexed log is a
 Milestone state only ever moves FORWARD: INITIALIZED to DEPOSITED to SUBMITTED to DISPUTED to APPROVED/REFUNDED/
 RESOLVED. The rule is enforced in SQL (see STATE_RANK), so replaying old blocks can never move a row backwards.
 Disputes move forward by (round, phase) for the same reason.
+
+The same transaction also keeps the marketplace in step (app.services.order_sync): it links agreements to the
+orders they were opened for, closes finished orders, and writes notifications and order-chat system messages.
  
  Run:  python -m app.indexer.worker
-Env:  RPC_URL, ESCROW_CONTRACT_ADDRESS, ARBITRATOR_CONTRACT_ADDRESS (optional, comma-separated court addresses),
-      DATABASE_URL, REDIS_URL (optional: cursor store + notifications), INDEXER_START_BLOCK, INDEXER_CONFIRMATIONS,
+Env:  RPC_URL, ESCROW_CONTRACT_ADDRESS, ARBITRATOR_CONTRACT_ADDRESS (comma-separated court addresses; default: the
+      courts in app.marketplace.courts), DATABASE_URL (also stores the block cursor), REDIS_URL (optional: live
+      notifications), INDEXER_START_BLOCK, INDEXER_CONFIRMATIONS,
       INDEXER_BLOCK_BATCH_SIZE, INDEXER_POLL_INTERVAL_SECONDS, INDEXER_MAX_BACKOFF_SECONDS
  One worker process indexes one chain; point RPC_URL at Anvil or at an Arbitrum RPC.
  """
@@ -27,7 +31,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Protocol
 
-from sqlalchemy import case, select, update
+from sqlalchemy import case, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from web3 import AsyncHTTPProvider, AsyncWeb3
@@ -52,6 +56,7 @@ from app.core.config import env_float, env_int, env_list, env_str
 from app.core.ids import agreement_uuid, dispute_uuid, milestone_uuid
 from app.db.models import (
     Agreement,
+    ChainCursor,
     ChainEvent,
     Dispute,
     JurorDraw,
@@ -59,6 +64,8 @@ from app.db.models import (
     User,
     VotingRound,
 )
+from app.marketplace import courts as court_registry
+from app.services import order_sync
 
 logger = logging.getLogger("escrow.indexer")
 
@@ -111,7 +118,8 @@ class IndexerSettings:
             batch_size=env_int("INDEXER_BLOCK_BATCH_SIZE", 2000),
             poll_interval=env_float("INDEXER_POLL_INTERVAL_SECONDS", 2.0),
             max_backoff=env_float("INDEXER_MAX_BACKOFF_SECONDS", 30.0),
-            court_addresses=tuple(env_list("ARBITRATOR_CONTRACT_ADDRESS")),
+            # Every registered court by default, so a listing's category can pick any of them.
+            court_addresses=tuple(env_list("ARBITRATOR_CONTRACT_ADDRESS") or court_registry.court_addresses()),
         )
         missing = [name for name, value in (("ESCROW_CONTRACT_ADDRESS", settings.contract_address),
                                             ("DATABASE_URL", settings.database_url)) if not value]
@@ -156,6 +164,35 @@ class RedisCursorStore:
 
     async def close(self) -> None:
         await self._redis.aclose()
+
+
+
+class DbCursorStore:
+    """Keeps the cursor next to the data it describes: wiping the database also rewinds the indexer."""
+
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession], name: str) -> None:
+        self._session_factory = session_factory
+        self._name = name[:200]
+        self._last: int | None = None
+
+    async def get(self) -> int | None:
+        async with self._session_factory() as session:
+            value = (await session.execute(
+                select(ChainCursor.block_number).where(ChainCursor.name == self._name))).scalar_one_or_none()
+        self._last = value
+        return value
+
+    async def set(self, block_number: int) -> None:
+        if block_number == self._last:
+            return
+        stmt = insert(ChainCursor).values(name=self._name, block_number=block_number,
+                                          updated_at=datetime.now(timezone.utc))
+        stmt = stmt.on_conflict_do_update(index_elements=[ChainCursor.name], set_={
+            "block_number": stmt.excluded.block_number, "updated_at": stmt.excluded.updated_at})
+        async with self._session_factory() as session, session.begin():
+            await session.execute(stmt)
+        self._last = block_number
+
 
 class Publisher(Protocol):
     async def publish(self, messages: list[dict[str, Any]]) -> None: ...
@@ -210,7 +247,9 @@ class _Context:
     agreement_id: uuid.UUID | None = None
     milestone_id: uuid.UUID | None = None
     dispute_id: uuid.UUID | None = None
+    order_id: uuid.UUID | None = None
     extra_participants: set[str] = field(default_factory=set)
+    live: list[dict[str, Any]] = field(default_factory=list)  # notifications / chat pushes caused by this log
 
 
 class _Deferred(Exception):
@@ -262,6 +301,9 @@ class EscrowEventIndexer:
         """Index every confirmed block after the cursor. Returns the number of events synced."""
         head = await self.w3.eth.block_number - self.confirmations
         last_indexed = await self.cursor.get()
+        if last_indexed is not None and last_indexed > head + self.confirmations:
+            logger.error("The chain is at block %s but block %s was already indexed: the node was reset while the "
+                         "database was kept. Reset both together (docker compose down -v).", head, last_indexed)
         from_block = self.start_block if last_indexed is None else last_indexed + 1
         synced = 0
         while from_block <= head:
@@ -317,15 +359,16 @@ class EscrowEventIndexer:
             abi_entry = TOPIC_TO_ABI[topic]
             name = abi_entry["name"]
             args = get_event_data(self.w3.codec, abi_entry, log)["args"]
-            ctx = await self._apply_escrow_event(session, name, args)
             block_time = await self._block_time(int(log["blockNumber"]))
+            ctx = await self._apply_escrow_event(session, name, args, log=log, block_time=block_time)
         elif source in self.court_addresses and topic in self.court_topics:
             abi_entry = TOPIC_TO_ABI[topic]
             name = abi_entry["name"]
             args = get_event_data(self.w3.codec, abi_entry, log)["args"]
             block_time = await self._block_time(int(log["blockNumber"]))
             ctx = await self._apply_court_event(
-                session, source, name, args, final=final, block_time=block_time, deferred_disputes=deferred_disputes
+                session, source, name, args, final=final, block_time=block_time, deferred_disputes=deferred_disputes,
+                key=f"{AsyncWeb3.to_hex(log['transactionHash'])}:{int(log['logIndex'])}",
             )
         else:
             return 0
@@ -350,9 +393,11 @@ class EscrowEventIndexer:
             "agreement_id": str(ctx.agreement_id) if ctx.agreement_id else None,
             "milestone_id": str(ctx.milestone_id) if ctx.milestone_id else None,
             "dispute_id": str(ctx.dispute_id) if ctx.dispute_id else None,
+            "order_id": str(ctx.order_id) if ctx.order_id else None,
             "data": payload,
             "participants": sorted(await self._participants(session, ctx)),
         })
+        notifications.extend(ctx.live)
         logger.info("Synced %s block=%s tx=%s", name, log["blockNumber"], tx_hash)
         return 1
 
@@ -380,8 +425,25 @@ class EscrowEventIndexer:
         return addresses
 
     # ------------------------------------------------------------------------------------------- escrow events
-    async def _apply_escrow_event(self, session: AsyncSession, name: str, args: Any) -> _Context | None:       
+    async def _apply_escrow_event(self, session: AsyncSession, name: str, args: Any, *, log: Any = None,
+                                  block_time: datetime | None = None) -> _Context | None:
         chain_id = await self.chain_id()
+        tx_hash = AsyncWeb3.to_hex(log["transactionHash"]) if log is not None else "0x"
+        key = f"{tx_hash}:{int(log['logIndex'])}" if log is not None else uuid.uuid4().hex
+        if name == "Evidence":  # ERC-1497: the group id packs (agreement << 128) | milestone
+            group = int(args["_evidenceGroupID"])
+            agreement_onchain_id, milestone_index = group >> 128, group & (2**128 - 1)
+            if not agreement_onchain_id or milestone_index > MAX_PG_INT:
+                return None
+            agreement_pk = await self._ensure_agreement(session, chain_id, agreement_onchain_id)
+            milestone_pk = milestone_uuid(chain_id, self.address, agreement_onchain_id, milestone_index)
+            await order_sync.on_evidence(session, milestone_pk, args["_party"], str(args["_evidence"]), tx_hash)
+            dispute_pk = (await session.execute(
+                select(Dispute.id).where(Dispute.milestone_id == milestone_pk))).scalar_one_or_none()
+            if dispute_pk is None:
+                return None
+            return _Context(agreement_id=agreement_pk, milestone_id=milestone_pk, dispute_id=dispute_pk)
+
         agreement_onchain_id = int(args["agreementId"])
 
         if name == "AgreementCreated":
@@ -390,6 +452,14 @@ class EscrowEventIndexer:
                 arbitrator=args["arbitrator"],
             )
             return _Context(agreement_id=agreement_pk)
+
+        if name == "AgreementReference":
+            agreement_pk = await self._ensure_agreement(session, chain_id, agreement_onchain_id)
+            ctx = _Context(agreement_id=agreement_pk)
+            ctx.live, ctx.order_id = await order_sync.on_escrow_event(
+                session, name, args, agreement_id=agreement_pk, milestone_id=None, dispute_id=None, key=key,
+                block_time=block_time)
+            return ctx
 
         milestone_index = int(args["milestoneId"])
         if milestone_index > MAX_PG_INT:
@@ -402,6 +472,8 @@ class EscrowEventIndexer:
         deadline: int | None = None
         if name == "MilestoneFunded":
             new_state, amount, deadline = "DEPOSITED", int(args["amount"]), int(args["deadline"])
+        elif name == "MilestoneDeadlineExtended":
+            new_state, deadline = "DEPOSITED", int(args["deadline"])
         elif name == "MilestoneSubmitted":
             new_state, cid = "SUBMITTED", bytes32_to_cid_v0(bytes(args["ipfsHash"]))
         elif name == "MilestoneApproved":
@@ -415,12 +487,16 @@ class EscrowEventIndexer:
         agreement_pk = await self._ensure_agreement(session, chain_id, agreement_onchain_id)
         milestone_pk = await self._apply_milestone_event(
             session, chain_id, agreement_pk, agreement_onchain_id, milestone_index,
-            new_state=new_state, cid=cid, amount=amount, deadline=deadline,)
+            new_state=new_state, cid=cid, amount=amount, deadline=deadline,
+            # A revised delivery (SUBMITTED again) and a deadline extension (still DEPOSITED) update in place.
+            same_state_ok=name in ("MilestoneSubmitted", "MilestoneDeadlineExtended"),
+            submitted_at=(block_time or datetime.now(timezone.utc)) if name == "MilestoneSubmitted" else None)
         ctx = _Context(agreement_id=agreement_pk, milestone_id=milestone_pk)
 
         if name == "DisputeRaised":
             ctx.dispute_id = await self._create_dispute(
-                session, chain_id, agreement_pk, agreement_onchain_id, milestone_pk, int(args["disputeId"]))
+                session, chain_id, agreement_pk, agreement_onchain_id, milestone_pk, int(args["disputeId"]),
+                raised_by=await self._tx_sender(log))
         elif name == "RulingExecuted":
             dispute = (await session.execute(
                 select(Dispute).where(Dispute.milestone_id == milestone_pk))).scalar_one_or_none()
@@ -429,7 +505,21 @@ class EscrowEventIndexer:
                 dispute.winning_ruling = int(args["ruling"])
                 dispute.phase_deadline = None
                 ctx.dispute_id = dispute.id
-        return ctx      
+        await session.flush()
+        ctx.live, ctx.order_id = await order_sync.on_escrow_event(
+            session, name, args, agreement_id=agreement_pk, milestone_id=milestone_pk, dispute_id=ctx.dispute_id,
+            key=key, block_time=block_time)
+        return ctx
+
+    async def _tx_sender(self, log: Any) -> str | None:
+        """Who sent the transaction (the party that opened a dispute). None when the node cannot say."""
+        if log is None:
+            return None
+        try:
+            tx = await self.w3.eth.get_transaction(log["transactionHash"])
+            return AsyncWeb3.to_checksum_address(tx["from"])
+        except Exception:
+            return None
 
     async def _ensure_agreement(
         self,
@@ -487,8 +577,13 @@ class EscrowEventIndexer:
         cid: str | None,
         amount: int | None,
         deadline: int | None,
+        same_state_ok: bool = False,
+        submitted_at: datetime | None = None,
     ) -> uuid.UUID:
         new_rank = STATE_RANK[new_state]
+        # Forward only; `same_state_ok` additionally lets an event refresh a row that is already in its state.
+        can_apply = (or_(_state_rank(Milestone.state) < new_rank, Milestone.state == new_state)
+                     if same_state_ok else _state_rank(Milestone.state) < new_rank)
         existing_id = (await session.execute(
             select(Milestone.id).where(
                 Milestone.agreement_id == agreement_pk,
@@ -503,11 +598,13 @@ class EscrowEventIndexer:
             changes["amount_wei"] = amount
         if deadline is not None:
             changes["deadline"] = _deadline_to_datetime(deadline)
+        if submitted_at is not None:
+            changes["submitted_at"] = submitted_at
 
         if existing_id is not None:
             await session.execute(
                 update(Milestone)
-                .where(Milestone.id == existing_id, _state_rank(Milestone.state) < new_rank)
+                .where(Milestone.id == existing_id, can_apply)
                 .values(**changes)
             )
             return existing_id
@@ -535,12 +632,14 @@ class EscrowEventIndexer:
         stmt = stmt.on_conflict_do_update(
             constraint="unique_agreement_milestone",
             set_=changes,
-            where=_state_rank(Milestone.state) < new_rank,
+            where=can_apply,
         )
         await session.execute(stmt)
         return milestone_pk
 
-    async def _create_dispute(self, session: AsyncSession, chain_id: int, agreement_pk: uuid.UUID, agreement_onchain_id: int, milestone_pk: uuid.UUID, onchain_dispute_id: int) -> uuid.UUID:
+    async def _create_dispute(self, session: AsyncSession, chain_id: int, agreement_pk: uuid.UUID,
+                              agreement_onchain_id: int, milestone_pk: uuid.UUID, onchain_dispute_id: int,
+                              raised_by: str | None = None) -> uuid.UUID:
         agreement = await session.get(Agreement, agreement_pk)
         arbitrator = agreement.arbitrator_address if agreement is not None else None
         _client, _contractor, chain_arbitrator, extra_data, *_ = await self.contract.functions.agreements(
@@ -555,13 +654,15 @@ class EscrowEventIndexer:
                 id=dispute_pk, milestone_id=milestone_pk, chain_id=chain_id, arbitrator_address=arbitrator,
                 arbitrator_dispute_id=onchain_dispute_id, subcourt_id=subcourt if subcourt <= MAX_PG_INT else 0,
                 current_round=0, state="WAITING",
+                raised_by_id=await self._upsert_user(session, raised_by) if raised_by else None,
             ).on_conflict_do_nothing()
         )
         return dispute_pk
 
     # -------------------------------------------------------------------------------------------- court events
     async def _apply_court_event(self, session: AsyncSession, court: str, name: str, args: Any, *, 
-    final: bool, block_time: datetime | None, deferred_disputes: set[tuple[str, int]] | None = None) -> _Context | None:
+    final: bool, block_time: datetime | None, deferred_disputes: set[tuple[str, int]] | None = None,
+    key: str | None = None) -> _Context | None:
         chain_id = await self.chain_id()
         onchain_dispute_id = int(args.get("disputeID", args.get("disputeId", 0)))
         dispute_key = (court, onchain_dispute_id)
@@ -654,6 +755,11 @@ class EscrowEventIndexer:
             dispute.current_round = max(dispute.current_round, round_index)
             dispute.state = "COMMIT"
             dispute.phase_deadline = commit_deadline
+            appeal_deadline = await self._appeal_deadline(court, onchain_dispute_id, round_index)
+            if appeal_deadline is not None:
+                await session.execute(update(VotingRound).where(
+                    VotingRound.dispute_id == dispute.id, VotingRound.round_index == round_index,
+                ).values(appeal_deadline=appeal_deadline))
 
         elif name in ("VoteCommitted", "VoteRevealed", "JurorDrawn", "JurorSlashed"):
             juror = AsyncWeb3.to_checksum_address(args["juror"])
@@ -728,7 +834,19 @@ class EscrowEventIndexer:
             dispute.winning_ruling = int(args["winningRuling"])
             dispute.phase_deadline = None
 
+        await session.flush()
+        ctx.live = await order_sync.on_court_event(session, name, args, dispute=dispute, round_index=round_index,
+                                                   key=key or uuid.uuid4().hex)
         return ctx
+
+    async def _appeal_deadline(self, court: str, onchain_dispute_id: int, round_index: int) -> datetime | None:
+        """When the round's appeal window closes (known up front on JurorCourt; None on courts without getRound)."""
+        try:
+            round_data = await self.w3.eth.contract(address=court, abi=COURT_ABI).functions.getRound(
+                onchain_dispute_id, round_index).call()
+            return _deadline_to_datetime(int(round_data[4])) if int(round_data[4]) else None
+        except Exception:
+            return None
 
     @staticmethod
     async def _upsert_user(session: AsyncSession, wallet_address: str):
@@ -765,8 +883,7 @@ async def run(settings: IndexerSettings, stop_event: asyncio.Event | None = None
             try:
                 if indexer is None:
                     chain_id = await w3.eth.chain_id  # fails fast (and retries) until the node is reachable
-                    if settings.redis_url:
-                        cursor = RedisCursorStore(settings.redis_url, cursor_key(chain_id, settings))
+                    cursor = DbCursorStore(session_factory, cursor_key(chain_id, settings))
                     indexer = EscrowEventIndexer(
                         w3, settings.contract_address, session_factory, cursor,
                         start_block=settings.start_block,
@@ -789,8 +906,6 @@ async def run(settings: IndexerSettings, stop_event: asyncio.Event | None = None
             except asyncio.TimeoutError:
                 pass
     finally:
-        if isinstance(cursor, RedisCursorStore):
-            await cursor.close()
         if publisher is not None:
             await publisher.close()
         await get_engine(settings.database_url).dispose()

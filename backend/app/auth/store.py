@@ -24,12 +24,23 @@ class AuthStore(Protocol):
     async def consume_nonce(self, nonce: str) -> bool: ...
     async def revoke(self, jti: str, expires_at: int) -> None: ...
     async def is_revoked(self, jti: str) -> bool: ...
+    async def hit(self, key: str, window_seconds: int) -> int: ...
 
 
 class MemoryAuthStore:
     def __init__(self) -> None:
         self._nonces: dict[str, float] = {}
         self._revoked: dict[str, float] = {}
+        self._hits: dict[str, tuple[int, float]] = {}
+
+    async def hit(self, key: str, window_seconds: int) -> int:
+        """Count an attempt for `key`; the counter resets `window_seconds` after the first attempt."""
+        count, expires = self._hits.get(key, (0, 0.0))
+        now = time.time()
+        if expires <= now:
+            count, expires = 0, now + window_seconds
+        self._hits[key] = (count + 1, expires)
+        return count + 1
 
     @staticmethod
     def _prune(entries: dict[str, float]) -> None:
@@ -74,6 +85,13 @@ class RedisAuthStore:
 
     async def is_revoked(self, jti: str) -> bool:
         return bool(await self._redis.exists(f"{self._prefix}:revoked:{jti}"))
+
+    async def hit(self, key: str, window_seconds: int) -> int:
+        name = f"{self._prefix}:hits:{key}"
+        count = await self._redis.incr(name)
+        if count == 1:
+            await self._redis.expire(name, window_seconds)
+        return int(count)
 
     async def close(self) -> None:
         await self._redis.aclose()

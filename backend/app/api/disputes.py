@@ -13,7 +13,12 @@ from sqlalchemy.orm import selectinload
 from app.api import schemas, views
 from app.api.deps import CurrentUser, DbSession
 from app.core.cid import cid_v0_to_bytes32
-from app.db.models import Agreement, ChainEvent, Dispute, DisputeEvidence, JurorDraw, Milestone
+from app.db.models import (
+    Agreement, ChainEvent, Dispute, DisputeEvidence, JurorDraw, Milestone, MilestoneSubmission, Order, OrderMilestone,
+)
+from app.marketplace import courts
+from app.services import notify
+from app.services.orders import dispute_phase
 from app.services.access import require_dispute_role
 from app.services.ipfs import pin_json_to_ipfs
 
@@ -73,8 +78,10 @@ class EvidenceResponse(BaseModel):
 _DISPUTE_LOAD = (
     selectinload(Dispute.milestone).selectinload(Milestone.agreement).selectinload(Agreement.client),
     selectinload(Dispute.milestone).selectinload(Milestone.agreement).selectinload(Agreement.contractor),
+    selectinload(Dispute.milestone).selectinload(Milestone.submissions).selectinload(MilestoneSubmission.submitter),
     selectinload(Dispute.voting_rounds),
     selectinload(Dispute.juror_draws).selectinload(JurorDraw.juror),
+    selectinload(Dispute.raised_by),
 )
 
 
@@ -110,16 +117,50 @@ def _rounds(dispute: Dispute) -> list[schemas.RoundView]:
                 revealed=d.revealed_at is not None,
                 vote_choice=d.vote_choice if d.revealed_at is not None else None,
                 slashed_amount=str(int(d.slashed_amount)) if d.slashed_amount is not None else None,
+                user=views.user_public(d.juror),
             ) for d in sorted(draws, key=lambda d: d.juror.wallet_address.lower())],
         ))
     return rounds
 
 
-def _list_item(dispute: Dispute, role: str) -> schemas.DisputeListItem:
+async def _orders_for(db, disputes: list[Dispute]) -> dict[UUID, tuple[Order, dict[int, OrderMilestone]]]:
+    """Orders behind the disputed milestones, keyed by agreement id."""
+    agreement_ids = {d.milestone.agreement_id for d in disputes}
+    if not agreement_ids:
+        return {}
+    orders = (await db.execute(
+        select(Order).where(Order.agreement_id.in_(agreement_ids)).options(selectinload(Order.milestones))
+    )).scalars()
+    return {o.agreement_id: (o, {m.position: m for m in o.milestones}) for o in orders}
+
+
+def _context(dispute: Dispute, linked: tuple[Order, dict[int, OrderMilestone]] | None) -> dict[str, Any]:
+    milestone = dispute.milestone
+    agreement = milestone.agreement
+    phase, ends_at = dispute_phase(dispute, dispute.voting_rounds)
+    court = courts.court_by_address(dispute.arbitrator_address)
+    order, items = linked if linked is not None else (None, {})
+    item = items.get(milestone.milestone_index)
+    raised_by_role = None
+    if dispute.raised_by_id is not None:
+        raised_by_role = "client" if dispute.raised_by_id == agreement.client_id else "contractor"
+    return dict(
+        phase=phase, phase_ends_at=ends_at, court_key=court.key if court else None,
+        order_id=order.id if order else None, order_number=order.order_number if order else None,
+        order_title=order.title if order else agreement.title,
+        milestone_title=item.title if item else milestone.title,
+        raised_by=dispute.raised_by.wallet_address if dispute.raised_by is not None else None,
+        raised_by_role=raised_by_role,
+    )
+
+
+def _list_item(dispute: Dispute, role: str,
+               linked: tuple[Order, dict[int, OrderMilestone]] | None = None) -> schemas.DisputeListItem:
     milestone = dispute.milestone
     return schemas.DisputeListItem(
         **views.dispute_summary(dispute).model_dump(),
-        court_name=views.court_name(dispute.subcourt_id),
+        **_context(dispute, linked),
+        court_name=views.court_name(dispute.subcourt_id, dispute.arbitrator_address),
         viewer_role=role,
         agreement_id=milestone.agreement_id,
         milestone_index=milestone.milestone_index,
@@ -153,6 +194,7 @@ async def list_disputes(
     )).scalars())
     juror_of = {d.dispute_id for d in (await db.execute(select(JurorDraw).where(JurorDraw.juror_id == user.id))).scalars()}
 
+    linked = await _orders_for(db, disputes)
     items = []
     for dispute in disputes:
         agreement = dispute.milestone.agreement
@@ -160,7 +202,7 @@ async def list_disputes(
         viewer = ("client" if agreement.client_id == user.id else "contractor") if is_party else "juror"
         if viewer == "juror" and dispute.id not in juror_of:
             continue  # defensive: never list a dispute the caller cannot open
-        items.append(_list_item(dispute, viewer))
+        items.append(_list_item(dispute, viewer, linked.get(agreement.id)))
     return schemas.DisputeList(items=items, total=total, limit=limit, offset=offset)
 
 
@@ -178,10 +220,18 @@ async def get_dispute(dispute_id: UUID, user: CurrentUser, db: DbSession) -> sch
         select(ChainEvent).where(ChainEvent.dispute_id == dispute.id)
         .order_by(ChainEvent.block_number, ChainEvent.log_index)
     )).scalars())
+    linked = (await _orders_for(db, [dispute])).get(agreement.id)
+    order, items = linked if linked is not None else (None, {})
+    item = items.get(milestone.milestone_index)
     return schemas.DisputeDetail(
         **views.dispute_summary(dispute).model_dump(),
+        **_context(dispute, linked),
+        order_requirements=order.requirements if order else None,
+        milestone_description=item.description if item else None,
+        meta_evidence_cid=order.meta_evidence_cid if order else None,
+        deliverables=[views.deliverable(s, milestone) for s in milestone.submissions],
         chain_id=dispute.chain_id,
-        court_name=views.court_name(dispute.subcourt_id),
+        court_name=views.court_name(dispute.subcourt_id, dispute.arbitrator_address),
         viewer_role=role,
         agreement_id=agreement.id,
         onchain_agreement_id=int(agreement.onchain_agreement_id) if agreement.onchain_agreement_id is not None else None,
@@ -227,6 +277,8 @@ async def list_evidence(dispute_id: UUID, user: CurrentUser, db: DbSession) -> l
             id=row.id, title=row.title, description=row.description, file_cid=row.ipfs_hash,
             ipfs_evidence_url=f"ipfs://{row.ipfs_hash}", evidence_json_cid=row.evidence_json_cid,
             submitted_by=row.submitter.wallet_address, submitter_role=submitter_role, submitted_at=row.submitted_at,
+            submitter=views.user_public(row.submitter), anchored_on_chain=row.anchored_tx_hash is not None,
+            anchored_tx_hash=row.anchored_tx_hash,
         ))
     return result
 
@@ -272,7 +324,15 @@ async def submit_evidence(
         submitted_at=submitted_at,
     )
     db.add(row)
+    # Tell the other party and the jurors that there is something new to read.
+    other = agreement.contractor if user.id == agreement.client_id else agreement.client
+    recipients = [other, *(draw.juror for draw in dispute.juror_draws if draw.round_index == dispute.current_round)]
+    live = await notify.notify_many(
+        db, recipients, type="evidence_submitted", title="New evidence in a dispute",
+        body=f"{views.display_name(user)} submitted “{body.evidence_title}”.", link=f"/disputes/{dispute.id}",
+        data={"dispute_id": str(dispute.id)})
     await db.commit()
+    await notify.publish(live)
     return EvidenceResponse(
         evidence_id=row.id,
         dispute_id=dispute.id,

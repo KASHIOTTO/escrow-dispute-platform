@@ -7,7 +7,10 @@ from sqlalchemy.schema import CreateTable
 from app.db.models import Base
 from tests.conftest import TEST_DATABASE_URL, apply_schema_sql, requires_db
 
-EXPECTED_TABLES = {"users", "agreements", "milestones", "disputes", "dispute_evidence", "voting_rounds", "milestone_submissions", "juror_draws", "chain_events"}
+EXPECTED_TABLES = {"users", "agreements", "milestones", "disputes", "dispute_evidence", "voting_rounds",
+                   "milestone_submissions", "juror_draws", "chain_events", "chain_cursors", "services", "favorites",
+                   "orders", "order_milestones", "order_events", "conversations", "messages", "reviews",
+                   "notifications"}
 
 def test_models_cover_every_schema_table():
     assert set(Base.metadata.tables) == EXPECTED_TABLES
@@ -96,4 +99,4 @@ async def test_models_create_the_same_database_schema_as_schema_sql(pg_schema):
     assert from_orm["columns"] == from_sql["columns"]
     assert from_orm["constraints"] == from_sql["constraints"]
     assert from_orm["indexes"] == from_sql["indexes"]
-    assert len(from_sql["columns"]) == 81
+    assert len(from_sql["columns"]) == 201

@@ -41,7 +41,8 @@ async def test_dashboard_lists_the_callers_agreements_with_roles_and_rollups(api
     assert by_id[1]["total_amount_wei"] == str(3 * 10**18)
     assert by_id[1]["milestone_states"] == {"SUBMITTED": 1, "DISPUTED": 1}
     assert by_id[1]["next_deadline"] is not None and by_id[2]["next_deadline"] is None
-    assert by_id[1]["contractor"] == {"wallet_address": address(CONTRACTOR), "username": None}
+    assert by_id[1]["contractor"]["wallet_address"] == address(CONTRACTOR)
+    assert by_id[1]["contractor"]["username"] is None
 
 
 async def test_dashboard_filters_and_paginates(api):

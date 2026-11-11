@@ -56,6 +56,13 @@ ESCROW_EVENTS: dict[str, dict[str, Any]] = {
                ("disputeId", "uint256", False)),
         _event("RulingExecuted", ("agreementId", "uint256", True), ("milestoneId", "uint256", True),
                ("ruling", "uint256", False)),
+        # Pact order flow
+        _event("AgreementReference", ("agreementId", "uint256", True), ("orderRef", "bytes32", True)),
+        _event("MilestoneDeadlineExtended", ("agreementId", "uint256", True), ("milestoneId", "uint256", True),
+               ("deadline", "uint256", False)),
+        # ERC-1497: evidence anchored by a party (the group id packs agreement and milestone)
+        _event("Evidence", ("_arbitrator", "address", True), ("_evidenceGroupID", "uint256", True),
+               ("_party", "address", True), ("_evidence", "string", False)),
     )
 }
 
@@ -67,6 +74,31 @@ ESCROW_FUNCTIONS: list[dict[str, Any]] = [
               [("amount", "uint256"), ("deadline", "uint256"), ("state", "uint8"),
                ("submissionIpfsHash", "bytes32"), ("disputeId", "uint256")], "view"),
     _function("executeDefaultSettlement", [("agreementId", "uint256")]),
+    _function("settlementTime", [("_agreementId", "uint256"), ("_milestoneId", "uint256")],
+              [("", "uint256")], "view"),
+    _function("getMilestoneTiming", [("_agreementId", "uint256"), ("_milestoneId", "uint256")],
+              [("deadline", "uint256"), ("submittedAt", "uint256"), ("settleAt", "uint256")], "view"),
+    _function("reviewPeriod", [], [("", "uint256")], "view"),
+    _function("agreementCount", [], [("", "uint256")], "view"),
+    _function("pendingWithdrawals", [("", "address")], [("", "uint256")], "view"),
+    # Writes used by the seeder and the live-chain tests (the browser signs these for real users).
+    _function("createAgreement", [("_contractor", "address"), ("_arbitrator", "address"), ("_extraData", "bytes")],
+              [("", "uint256")]),
+    _function("openOrder", [("_contractor", "address"), ("_arbitrator", "address"), ("_extraData", "bytes"),
+                            ("_orderRef", "bytes32"), ("_metaEvidence", "string"), ("_deadline", "uint256")],
+              [("agreementId", "uint256")], "payable"),
+    _function("fundMilestone", [("_agreementId", "uint256"), ("_milestoneId", "uint256"), ("_deadline", "uint256")],
+              mutability="payable"),
+    _function("extendDeadline", [("_agreementId", "uint256"), ("_milestoneId", "uint256"),
+                                 ("_newDeadline", "uint256")]),
+    _function("submitMilestone", [("_agreementId", "uint256"), ("_milestoneId", "uint256"),
+                                  ("_ipfsHash", "bytes32")]),
+    _function("approveMilestone", [("_agreementId", "uint256"), ("_milestoneId", "uint256")]),
+    _function("refundMilestone", [("_agreementId", "uint256"), ("_milestoneId", "uint256")]),
+    _function("raiseDispute", [("_agreementId", "uint256"), ("_milestoneId", "uint256")], mutability="payable"),
+    _function("submitEvidence", [("_agreementId", "uint256"), ("_milestoneId", "uint256"),
+                                 ("_evidence", "string")]),
+    _function("withdrawPending", []),
 ]
 
 ESCROW_ABI: list[dict[str, Any]] = [*ESCROW_EVENTS.values(), *ESCROW_FUNCTIONS]
@@ -121,6 +153,35 @@ COURT_FUNCTIONS: list[dict[str, Any]] = [
                ("tentativeRuling", "uint256"), ("drawnJurors", "address[]")], "view"),
     _function("executeRuling", [("disputeID", "uint256")]),
     _function("appeal", [("disputeID", "uint256"), ("extraData", "bytes")], mutability="payable"),
+    _function("arbitrationCost", [("extraData", "bytes")], [("", "uint256")], "view"),
+    _function("getAppealCost", [("disputeID", "uint256")], [("", "uint256")], "view"),
+    _function("baseArbitrationFee", [], [("", "uint256")], "view"),
+    _function("commitDuration", [], [("", "uint256")], "view"),
+    _function("revealDuration", [], [("", "uint256")], "view"),
+    _function("appealDuration", [], [("", "uint256")], "view"),
+    _function("jurorPoolSize", [], [("", "uint256")], "view"),
+    _function("disputeCount", [], [("", "uint256")], "view"),
+    _function("MIN_STAKE", [], [("", "uint256")], "view"),
+    _function("stakedBalance", [("", "address")], [("", "uint256")], "view"),
+    _function("ethRewards", [("", "address")], [("", "uint256")], "view"),
+    _function("activeDisputeCount", [("", "address")], [("", "uint256")], "view"),
+    _function("hashVote", [("disputeID", "uint256"), ("roundIndex", "uint256"), ("juror", "address"),
+                           ("ruling", "uint256"), ("salt", "bytes32")], [("", "bytes32")], "pure"),
+    _function("stake", [("amount", "uint256")]),
+    _function("unstake", [("amount", "uint256")]),
+    _function("commitVote", [("disputeID", "uint256"), ("commitHash", "bytes32")]),
+    _function("revealVote", [("disputeID", "uint256"), ("ruling", "uint256"), ("salt", "bytes32")]),
+    _function("withdrawEthRewards", []),
+]
+
+JURY_TOKEN_ABI: list[dict[str, Any]] = [
+    _function("balanceOf", [("account", "address")], [("", "uint256")], "view"),
+    _function("allowance", [("owner", "address"), ("spender", "address")], [("", "uint256")], "view"),
+    _function("faucetClaimed", [("", "address")], [("", "bool")], "view"),
+    _function("approve", [("spender", "address"), ("amount", "uint256")], [("", "bool")]),
+    _function("transfer", [("to", "address"), ("amount", "uint256")], [("", "bool")]),
+    _function("mint", [("to", "address"), ("amount", "uint256")]),
+    _function("faucet", []),
 ]
 
 COURT_ABI: list[dict[str, Any]] = [*ALL_COURT_EVENTS, *COURT_FUNCTIONS]

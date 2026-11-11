@@ -1,10 +1,11 @@
-"""Full-stack end-to-end: Anvil + indexer + BullMQ keepers + Redis notifications + PostgreSQL + the HTTP API.
+"""Full-stack end-to-end: Anvil + real contracts + indexer + BullMQ keepers + Redis + PostgreSQL + the HTTP API.
 
-One agreement walks the whole M4 feature set with real signatures and real transactions:
-SIWE sign-in -> fund two milestones -> deliverable upload (spec endpoint 1) -> on-chain submission -> dispute ->
-evidence (spec endpoint 2) -> keepers draw jurors -> juror dashboard (spec endpoint 3) -> commit/reveal ->
-keepers advance phases, slash the juror who did not reveal, finalize the ruling -> escrow pays out; meanwhile the
-keepers also auto-refund the second milestone, whose deadline passed undelivered.
+One order walks the whole product with real signatures and real transactions:
+SIWE sign-in -> listing -> order request -> accept (meta-evidence pinned) -> openOrder funds milestone 1 and links
+the order -> second milestone proposed, agreed and funded -> delivery upload + on-chain submission -> the contractor
+disputes -> evidence uploaded and anchored on-chain -> jurors are drawn, commit and reveal -> keepers announce the
+phases, slash the silent juror and execute the ruling -> escrow pays out -> the second milestone is auto-refunded
+at its deadline -> the order completes and both parties review it. Notifications and chat follow along.
 """
 import asyncio
 import contextlib
@@ -13,49 +14,48 @@ import httpx
 import pytest
 from bullmq import Queue, Worker
 from eth_account import Account
-from eth_utils import keccak
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from app.api.deps import get_db
 from app.api.realtime import hub
 from app.auth.store import MemoryAuthStore, get_auth_store
+from app.chain import reader
 from app.core.cid import cid_v0_to_bytes32
-from app.core.ids import agreement_uuid, milestone_uuid
-from app.indexer.worker import EscrowEventIndexer, MemoryCursorStore, RedisPublisher
+from app.indexer.worker import DbCursorStore, EscrowEventIndexer, RedisPublisher
 from app.keepers.processor import KeeperProcessor
 from app.keepers.scheduler import KeeperScheduler
 from app.keepers.settings import ANVIL_KEEPER_KEY, KeeperSettings
 from app.keepers.tx import TxSender
 from app.main import app
 from app.services.ipfs import mock_cid
-from tests.chain.conftest import wait_for
+from tests.chain.conftest import FEE, JURORS, STAKE, deploy_system, wait_for
 from tests.conftest import apply_schema_sql
 from tests.helpers import ApiHarness
 
 pytestmark = pytest.mark.chain
 
-CLIENT, CONTRACTOR, JUROR_A, JUROR_B, STRANGER = 0, 1, 2, 3, 4
-ONE_ETH = 10**18
-FEE = 10**15
+CLIENT, CONTRACTOR, STRANGER = 0, 1, 5
+ETH = 10**18
 DELIVERABLE = b"%PDF-1.7\nfull-stack deliverable\x00\x01"
 
 
 @pytest.fixture
 async def stack(chain, pg_schema, redis_url, monkeypatch, tmp_path):
-    court = await chain.deploy("MockCourt", FEE, 3, 5, 6, 2)
-    escrow = await chain.deploy("KeeperTestEscrow")
-    await chain.send(court.functions.setJurorPool([chain.address(JUROR_A), chain.address(JUROR_B)], [2, 1]), 0)
+    escrow, _token, court = await deploy_system(chain, review_period=600, commit=8, reveal=8, appeal=4)
 
     engine, _ = pg_schema
     await apply_schema_sql(engine)
     factory = async_sessionmaker(engine, expire_on_commit=False)
     for key, value in {"JWT_SECRET": "e2e-" + "s" * 44, "IPFS_MOCK": "true", "IPFS_CACHE_DIR": str(tmp_path),
-                       "INDEXER_WAIT_SECONDS": "10", "REDIS_URL": redis_url}.items():
+                       "INDEXER_WAIT_SECONDS": "10", "REDIS_URL": redis_url, "RPC_URL": chain.url,
+                       "ESCROW_CONTRACT_ADDRESS": escrow.address,
+                       "COURT_ADDRESSES": f"design={court.address}"}.items():
         monkeypatch.setenv(key, value)
+    reader.clear_cache()
 
     stop = asyncio.Event()
     publisher = RedisPublisher(redis_url)
-    indexer = EscrowEventIndexer(chain.w3, escrow.address, factory, MemoryCursorStore(),
+    indexer = EscrowEventIndexer(chain.w3, escrow.address, factory, DbCursorStore(factory, "test-cursor"),
                                  court_addresses=(court.address,), publisher=publisher)
     settings = KeeperSettings(rpc_url=chain.url, escrow_address=escrow.address, redis_url=redis_url,
                               private_key=ANVIL_KEEPER_KEY, court_addresses=(court.address,),
@@ -86,7 +86,7 @@ async def stack(chain, pg_schema, redis_url, monkeypatch, tmp_path):
     app.dependency_overrides[get_db] = override_db
     app.dependency_overrides[get_auth_store] = lambda: store
     await hub.ensure_listener()
-    subscriptions = {who: hub.subscribe(chain.address(who)) for who in (CLIENT, JUROR_A, STRANGER)}
+    subscriptions = {who: hub.subscribe(chain.address(who)) for who in (CLIENT, JURORS[0], STRANGER)}
     inbox = {who: queue for who, (_sub_id, queue) in subscriptions.items()}
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as http:
         yield type("Stack", (), dict(chain=chain, court=court, escrow=escrow, api=ApiHarness(http, factory, store),
@@ -116,119 +116,171 @@ def _drain(queue) -> list[dict]:
     return messages
 
 
-async def test_full_dispute_lifecycle_across_every_backend_component(stack):
+async def _ok(api: ApiHarness, method: str, url: str, as_: int, **kwargs):
+    response = await api.http.request(method, url, headers=await api.headers(as_), **kwargs)
+    assert response.status_code < 300, (method, url, response.status_code, response.text)
+    return response.json() if response.content else None
+
+
+async def test_an_order_from_listing_to_ruling_across_every_component(stack):
     s, chain, api = stack, stack.chain, stack.api
-    for who in (CLIENT, CONTRACTOR, JUROR_A, JUROR_B, STRANGER):
+    for who in (CLIENT, CONTRACTOR, *JURORS, STRANGER):
         await api.login(who)  # real EIP-4361 messages signed with the Anvil keys
 
-    # ---- Client opens the agreement with the court as arbitrator and escrows two milestones.
-    await chain.send(s.escrow.functions.createAgreement(chain.address(CONTRACTOR), s.court.address, b""), CLIENT)
-    now = await chain.now()
-    await chain.send(s.escrow.functions.fundMilestone(1, 1, now + 900), CLIENT, value=ONE_ETH)
-    await chain.send(s.escrow.functions.fundMilestone(1, 2, now + 4), CLIENT, value=ONE_ETH // 2)
-    agreement_id = agreement_uuid(31337, s.escrow.address, 1)
-    milestone_1 = milestone_uuid(31337, s.escrow.address, 1, 1)
+    # ---- The contractor sets up a profile and publishes a listing in a category judged by the design court.
+    await _ok(api, "PATCH", "/api/v1/users/me", CONTRACTOR, json={"username": "lena", "display_name": "Lena"})
+    listing = await _ok(api, "POST", "/api/v1/services", CONTRACTOR, json={
+        "title": "I will design a minimalist logo", "category_slug": "graphics-design",
+        "subcategory_slug": "logo-design", "description": "A simple, distinctive mark in vector format.",
+        "packages": [{"tier": "basic", "name": "Basic", "price_wei": str(ETH), "delivery_days": 3}]})
+    found = await _ok(api, "GET", "/api/v1/services?q=logo", STRANGER)
+    assert [i["id"] for i in found["items"]] == [listing["id"]]
 
-    # ---- Spec endpoint 1: the contractor uploads the deliverable through the API, then anchors it on-chain.
-    submit_url = f"/api/v1/agreements/{agreement_id}/milestones/{milestone_1}/submit"
-    form = {"submission_title": "Dashboard v1", "deliverable_description": "Responsive dashboard + wallet login"}
-    files = {"file": ("dashboard.pdf", DELIVERABLE, "application/pdf")}
+    # ---- Request, accept: the terms are pinned as ERC-1497 meta-evidence.
+    order = await _ok(api, "POST", "/api/v1/orders", CLIENT, json={
+        "service_id": listing["id"], "package_tier": "basic", "requirements": "A logo for a bakery."})
+    assert order["status"] == "REQUESTED" and order["court"]["address"] == s.court.address
+    order = await _ok(api, "POST", f"/api/v1/orders/{order['id']}/accept", CONTRACTOR)
+    assert order["status"] == "ACCEPTED" and order["meta_evidence_uri"].startswith("/ipfs/")
+    order_url = f"/api/v1/orders/{order['id']}"
+
+    # ---- The client funds milestone 1 with openOrder; the indexer links the agreement to the order.
+    now = await chain.now()
+    await chain.send(s.escrow.functions.openOrder(
+        chain.address(CONTRACTOR), s.court.address, b"", bytes.fromhex(order["order_ref"][2:]),
+        order["meta_evidence_uri"], now + 900), CLIENT, value=ETH)
+
+    async def order_where(check, as_=CLIENT):
+        body = await _ok(api, "GET", order_url, as_)
+        return body if check(body) else None
+
+    order = await wait_for(lambda: order_where(lambda o: o["status"] == "ACTIVE"), message="order linked")
+    assert order["agreement"]["onchain_agreement_id"] == 1 and order["milestones"][0]["state"] == "DEPOSITED"
+
+    # ---- A follow-up milestone under the same agreement: proposed by the contractor, agreed and funded.
+    order = await _ok(api, "POST", f"{order_url}/milestones", CONTRACTOR, json={
+        "title": "Business card", "amount_wei": str(ETH // 2), "delivery_days": 1})
+    second = order["milestones"][1]
+    assert second["state"] == "PROPOSED"
+    assert (await api.post(f"{order_url}/milestones/{second['id']}/accept", as_=CONTRACTOR)).status_code == 403
+    await _ok(api, "POST", f"{order_url}/milestones/{second['id']}/accept", CLIENT)
+    await chain.send(s.escrow.functions.fundMilestone(1, 2, await chain.now() + 5), CLIENT, value=ETH // 2)
+
+    # ---- Delivery: upload through the API, then anchor the CID on-chain.
+    first = order["milestones"][0]["onchain"]
+    submit_url = (f"/api/v1/agreements/{order['agreement']['id']}/milestones/{first['milestone_id']}/submit")
+    form = {"submission_title": "Logo v1", "deliverable_description": "Vector files"}
+    files = {"file": ("logo.pdf", DELIVERABLE, "application/pdf")}
     assert (await api.post(submit_url, as_=CLIENT, data=form, files=files)).status_code == 403
     uploaded = await api.post(submit_url, as_=CONTRACTOR, data=form, files=files)
     assert uploaded.status_code == 201, uploaded.text
     cid = uploaded.json()["ipfs_metadata_url"].removeprefix("ipfs://")
     assert cid == mock_cid(DELIVERABLE)
     await chain.send(s.escrow.functions.submitMilestone(1, 1, cid_v0_to_bytes32(cid)), CONTRACTOR)
-    contractor_before = await chain.balance(CONTRACTOR)  # the contractor sends no more transactions
+    order = await wait_for(lambda: order_where(lambda o: o["milestones"][0]["state"] == "SUBMITTED"),
+                           message="indexed delivery")
+    delivered = order["milestones"][0]["onchain"]
+    assert delivered["deliverables"][0]["anchored_on_chain"] is True and delivered["settle_at"] is not None
+    revision = await _ok(api, "POST", f"{order_url}/revision", CLIENT,
+                         json={"milestone_position": 1, "message": "Please try a serif."})
+    assert any(e["event"] == "revision_requested" for e in revision["timeline"])
 
-    async def milestone_state(index, expected):
-        detail = await _json(api, f"/api/v1/agreements/{agreement_id}", CLIENT)
-        milestone = next(m for m in detail["milestones"] if m["milestone_index"] == index)
-        return detail if milestone["state"] == expected else None
-
-    detail = await wait_for(lambda: milestone_state(1, "SUBMITTED"), message="indexed submission")
-    (deliverable,) = detail["milestones"][0]["deliverables"]
-    assert deliverable["anchored_on_chain"] is True and deliverable["attachment_cid"] == cid
-    assert [e["event"] for e in detail["milestones"][0]["timeline"]] == ["MilestoneFunded", "MilestoneSubmitted"]
-
-    # ---- The client disputes the deliverable on-chain (pays the arbitration fee).
-    await chain.send(s.escrow.functions.raiseDispute(1, 1), CLIENT, value=FEE)
+    # ---- The contractor (not only the client) can take it to the court.
+    await chain.send(s.escrow.functions.raiseDispute(1, 1), CONTRACTOR, value=FEE)
+    contractor_before = await chain.balance(CONTRACTOR)
 
     async def dispute_listed():
-        listed = await _json(api, "/api/v1/disputes", CLIENT)
+        listed = await _ok(api, "GET", "/api/v1/disputes", CLIENT)
         return listed["items"][0] if listed["items"] else None
 
     dispute = await wait_for(dispute_listed, message="indexed dispute")
     dispute_url = f"/api/v1/disputes/{dispute['id']}"
-    assert dispute["arbitrator_dispute_id"] == 1 and dispute["viewer_role"] == "client"
+    assert dispute["raised_by_role"] == "contractor" and dispute["order_id"] == order["id"]
+    assert dispute["court_name"] == "Design & Visual Arts Court"
     assert (await api.get(dispute_url, as_=STRANGER)).status_code == 403
+    assert (await _ok(api, "GET", order_url, CLIENT))["effective_status"] == "IN_DISPUTE"
 
-    # ---- Spec endpoint 2: both parties file evidence (file pinned first through /ipfs/upload).
-    for who, title in ((CLIENT, "Missing features"), (CONTRACTOR, "Acceptance checklist")):
-        pinned = await api.post("/api/v1/ipfs/upload", as_=who, files={"file": (f"{who}.txt", title.encode(), "text/plain")})
-        evidence = await api.post(f"{dispute_url}/evidence", as_=who, json={
-            "evidence_title": title, "evidence_summary": f"{title}: see attached file", "file_cid": pinned.json()["cid"]})
-        assert evidence.status_code == 200, evidence.text
-        assert evidence.json()["erc1497_evidence_url"].startswith("ipfs://")
-    assert (await api.post(f"{dispute_url}/evidence", as_=JUROR_A, json={
-        "evidence_title": "x", "evidence_summary": "y", "file_cid": cid})).status_code == 403
+    # ---- Evidence: uploaded through the API, then anchored with MilestoneEscrow.submitEvidence (ERC-1497).
+    pinned = await _ok(api, "POST", "/api/v1/ipfs/upload", CLIENT, files={"file": ("brief.txt", b"brief", "text/plain")})
+    evidence = await _ok(api, "POST", f"{dispute_url}/evidence", CLIENT, json={
+        "evidence_title": "Original brief", "evidence_summary": "Asked for a serif.", "file_cid": pinned["cid"]})
+    uri = "/ipfs/" + evidence["erc1497_evidence_url"].removeprefix("ipfs://")
+    await chain.send(s.escrow.functions.submitEvidence(1, 1, uri), CLIENT)
 
-    # ---- Keepers end the evidence period: jurors are drawn. Spec endpoint 3 shows the juror's assignment.
+    async def anchored():
+        rows = await _ok(api, "GET", f"{dispute_url}/evidence", CONTRACTOR)
+        return rows if rows and rows[0]["anchored_on_chain"] else None
+
+    await wait_for(anchored, message="anchored evidence")
+
+    # ---- Jurors: drawn at dispute creation; two vote for the contractor, one stays silent.
+    voters, silent = JURORS[:2], JURORS[2]
+
     async def drawn(who, phase):
-        board = await _json(api, f"/api/v1/juror/{chain.address(who)}/disputes", who)
+        board = await _ok(api, "GET", f"/api/v1/juror/{chain.address(who)}/disputes", who)
         active = board["active_drawn_disputes"]
-        return active[0] if active and active[0]["current_phase"] == phase else None
+        return active[0] if active and active[0]["phase"] == phase else None
 
-    assignment = await wait_for(lambda: drawn(JUROR_A, "COMMIT"), timeout=30, message="juror draw")
-    assert (assignment["dispute_id"], assignment["drawn_votes_count"]) == (1, 2)
-    assert assignment["court_name"] == "General Court" and assignment["has_committed"] is False
-    juror_view = await _json(api, f"/api/v1/agreements/{agreement_id}", JUROR_A)
-    assert juror_view["role"] == "juror"  # jurors may read the deliverable they judge
-    assert len(await _json(api, f"{dispute_url}/evidence", JUROR_A)) == 2
+    assignment = await wait_for(lambda: drawn(voters[0], "COMMIT"), message="juror draw")
+    assert assignment["order_title"] == "I will design a minimalist logo" and assignment["has_committed"] is False
+    case = await _ok(api, "GET", dispute_url, voters[0])
+    assert case["viewer_role"] == "juror" and case["order_requirements"] == "A logo for a bakery."
+    assert case["deliverables"][0]["attachment_cid"] == cid and case["meta_evidence_cid"]
+    assert (await _ok(api, "GET", order_url, voters[0]))["role"] == "juror"
+    salts = {j: bytes([j]) * 32 for j in voters}
+    for juror in voters:
+        commitment = await s.court.functions.hashVote(1, 0, chain.address(juror), 2, salts[juror]).call()
+        await chain.send(s.court.functions.commitVote(1, commitment), juror)
+    await wait_for(lambda: drawn(voters[0], "REVEAL"), timeout=30, message="reveal phase")
+    for juror in voters:
+        await chain.send(s.court.functions.revealVote(1, 2, salts[juror]), juror)
 
-    salt = keccak(text="juror-a-secret")
-    await chain.send(s.court.functions.commitVote(1, keccak((2).to_bytes(32, "big") + salt)), JUROR_A)
-    await chain.send(s.court.functions.commitVote(1, keccak(text="b never reveals")), JUROR_B)
-    await wait_for(lambda: drawn(JUROR_A, "REVEAL"), timeout=30, message="reveal phase")
-    await chain.send(s.court.functions.revealVote(1, 2, salt), JUROR_A)
-
-    # ---- Keepers: reveal -> appeal (+ slash B), appeal window expires -> ruling executed by the escrow.
+    # ---- Keepers: announce APPEAL (slashing the silent juror), then execute the ruling when the window closes.
     async def resolved():
-        body = await _json(api, dispute_url, CONTRACTOR)
+        body = await _ok(api, "GET", dispute_url, CONTRACTOR)
         return body if body["state"] == "RESOLVED" else None
 
-    final = await wait_for(resolved, timeout=45, message="resolution")
-    assert final["winning_ruling"] == 2
-    (round0,) = final["rounds"]
-    jurors = {j["juror"]: j for j in round0["jurors"]}
-    assert jurors[chain.address(JUROR_A)]["vote_choice"] == 2 and jurors[chain.address(JUROR_A)]["revealed"]
-    assert jurors[chain.address(JUROR_B)]["slashed_amount"] == str(ONE_ETH)  # 1 vote x 1 ether (MockCourt)
-    assert (round0["votes_committed"], round0["votes_revealed"]) == (3, 2)
-    timeline = [e["event"] for e in final["timeline"]]
-    assert {"DisputeRaised", "JurorDrawn", "RoundStarted", "VoteRevealed", "JurorSlashed", "RulingExecuted"} <= set(timeline)
-    assert await chain.balance(CONTRACTOR) - contractor_before == ONE_ETH  # ruling 2: the escrow paid the contractor
-    await wait_for(lambda: milestone_state(1, "RESOLVED"), message="milestone resolved")
+    final = await wait_for(resolved, timeout=60, message="resolution")
+    assert final["winning_ruling"] == 2 and final["phase"] == "RESOLVED"
+    jurors = {j["juror"]: j for j in final["rounds"][0]["jurors"]}
+    assert jurors[chain.address(voters[0])]["vote_choice"] == 2
+    assert int(jurors[chain.address(silent)]["slashed_amount"]) > 0
+    assert await s.court.functions.stakedBalance(chain.address(silent)).call() < STAKE
+    assert await chain.balance(CONTRACTOR) - contractor_before == ETH  # ruling 2: the escrow paid the contractor
 
-    # ---- Meanwhile the keepers refunded milestone 2 (deadline passed, nothing delivered).
-    detail = await wait_for(lambda: milestone_state(2, "REFUNDED"), timeout=30, message="default settlement")
-    assert detail["status"] == "COMPLETED"
-    refund_events = [e for e in detail["milestones"][1]["timeline"] if e["event"] == "MilestoneRefunded"]
-    assert refund_events and refund_events[0]["data"]["amount"] == str(ONE_ETH // 2)  # > 2^53: string
+    # ---- Meanwhile milestone 2 passed its deadline undelivered: refunded by the keeper. The order completes.
+    order = await wait_for(lambda: order_where(lambda o: o["status"] == "COMPLETED"), timeout=45,
+                           message="order completion")
+    assert [m["state"] for m in order["milestones"]] == ["RESOLVED", "REFUNDED"]
+    assert order["totals"]["refunded_wei"] == str(ETH // 2) and order["can_review"] is True
+    events = [e["event"] for e in order["timeline"]]
+    assert events.index("requested") < events.index("accepted") < events.index("MilestoneFunded")
+    assert {"AgreementReference", "Evidence", "DisputeRaised", "RulingExecuted",
+            "MilestoneRefunded", "completed"} <= set(events)
+    reviewed = await _ok(api, "POST", f"{order_url}/reviews", CLIENT, json={"rating": 4, "comment": "Fair outcome."})
+    assert reviewed["can_review"] is False
+    assert (await api.post(f"{order_url}/reviews", as_=CLIENT, json={"rating": 5})).status_code == 409
+    profile = await _ok(api, "GET", "/api/v1/profiles/lena", STRANGER)
+    assert profile["stats"] == {"rating": 4.0, "rating_count": 1, "orders_completed_as_seller": 1,
+                                "orders_completed_as_client": 0}
 
-    # ---- History, closed evidence, keeper outcomes, live notifications.
-    board = await _json(api, f"/api/v1/juror/{chain.address(JUROR_A)}/disputes", JUROR_A)
-    assert board["active_drawn_disputes"] == [] and board["past_disputes"][0]["current_phase"] == "RESOLVED"
-    closed = await api.post(f"{dispute_url}/evidence", as_=CLIENT, json={
-        "evidence_title": "late", "evidence_summary": "late", "file_cid": cid})
-    assert closed.status_code == 409
+    # ---- Notifications, order chat and live pushes followed every step.
+    inbox = await _ok(api, "GET", "/api/v1/notifications", CONTRACTOR)
+    types = {n["type"] for n in inbox["items"]}
+    assert {"order_requested", "milestone_funded", "revision_requested", "dispute_resolved", "order_completed",
+            "review_received"} <= types
+    juror_types = {n["type"] for n in (await _ok(api, "GET", "/api/v1/notifications", voters[0]))["items"]}
+    assert {"juror_drawn", "juror_reveal", "juror_resolved"} <= juror_types
+    assert "juror_slashed" in {n["type"] for n in (await _ok(api, "GET", "/api/v1/notifications", silent))["items"]}
+    chat_log = await _ok(api, "GET", f"/api/v1/conversations/{order['conversation_id']}/messages", CLIENT)
+    system_lines = [m["body"] for m in chat_log["items"] if m["kind"] == "system"]
+    assert any("is funded" in line for line in system_lines) and any("jury ruled" in line for line in system_lines)
 
     executed = [r for r in s.results.values() if r["status"] == "executed"]
-    assert len(executed) >= 5  # draw, commit->reveal, reveal->appeal, slash, appeal->resolved (+ refund)
+    assert len(executed) >= 4  # announce REVEAL, announce APPEAL, execute ruling, refund
     assert all(0 < r["seconds_after_deadline"] < 120 for r in executed)  # spec: within 120 s of expiry
-
-    client_events = {m["event"] for m in _drain(s.inbox[CLIENT])}
-    juror_events = {m["event"] for m in _drain(s.inbox[JUROR_A])}
-    assert {"AgreementCreated", "DisputeRaised", "RulingExecuted", "MilestoneRefunded"} <= client_events
-    assert {"JurorDrawn", "VoteRevealed", "RulingExecuted"} <= juror_events
-    assert "AgreementCreated" not in juror_events  # jurors were drawn later; earlier agreement events are private
-    assert _drain(s.inbox[STRANGER]) == []
+    client_pushes = _drain(s.inbox[CLIENT])
+    assert {"chain_event", "notification", "message", "order_update"} <= {m["type"] for m in client_pushes}
+    assert not _drain(s.inbox[STRANGER])  # nothing leaks to an unrelated wallet
+    status = await _ok(api, "GET", "/api/v1/chain/status", STRANGER)
+    assert status["lag"] == 0 and status["indexed_block"] > 0

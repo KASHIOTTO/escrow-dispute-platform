@@ -5,7 +5,9 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api import agreements, auth, disputes, ipfs, juror, realtime, users
+from app.api import (
+    agreements, auth, conversations, disputes, ipfs, juror, meta, notifications, orders, realtime, services, users,
+)
 from app.api.routes import router as deliverables_router
 from app.core.config import env_bool, env_list
 
@@ -35,11 +37,12 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(
-    title="Decentralized Escrow API",
-    version="0.4.0",
+    title="Pact API",
+    version="1.0.0",
     description=(
-        "Backend service layer for escrow metadata and dispute management. Sign in with Ethereum "
-        "(GET /api/v1/auth/nonce, POST /api/v1/auth/verify) and send the returned JWT as a Bearer token."
+        "Pact: a freelance marketplace with milestone escrow and decentralized dispute resolution. Browse listings "
+        "without an account; to act, sign in with Ethereum (GET /api/v1/auth/nonce, POST /api/v1/auth/verify) or "
+        "with a password (POST /api/v1/auth/login) and send the returned JWT as a Bearer token."
     ),
     lifespan=lifespan,  
 )
@@ -49,12 +52,18 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=env_list("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"),
     allow_credentials=True,
-    allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
 
 app.include_router(auth.router)
 app.include_router(users.router)
+app.include_router(users.profiles_router)
+app.include_router(meta.router)
+app.include_router(services.router)
+app.include_router(orders.router)
+app.include_router(conversations.router)
+app.include_router(notifications.router)
 app.include_router(agreements.router)
 # POST /api/v1/agreements/{agreement_id}/milestones/{milestone_id}/submit
 app.include_router(deliverables_router)

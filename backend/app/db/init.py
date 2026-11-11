@@ -15,8 +15,9 @@ from app.core.config import env_str
 
 SCHEMA_SQL = pathlib.Path(__file__).with_name("schema.sql")
 # Children first, so DROP never trips over a foreign key.
-TABLES = ("chain_events", "juror_draws", "voting_rounds", "dispute_evidence", "disputes", "milestone_submissions",
-          "milestones", "agreements", "users")
+TABLES = ("notifications", "reviews", "messages", "conversations", "order_events", "order_milestones", "orders",
+          "favorites", "services", "chain_cursors", "chain_events", "juror_draws", "voting_rounds",
+          "dispute_evidence", "disputes", "milestone_submissions", "milestones", "agreements", "users")
 
 
 async def init_database(database_url: str, *, create_database: bool = False, reset: bool = False) -> None:

@@ -15,6 +15,17 @@ contract JuryToken is ERC20, Ownable {
     function mint(address to, uint256 amount) external onlyOwner {
         _mint(to, amount);
     }
+
+    /// Test-network faucet: every address may claim FAUCET_AMOUNT once, so anyone can try being a juror.
+    /// JURY has no market value here; a production deployment would distribute or sell the token instead.
+    uint256 public constant FAUCET_AMOUNT = 1_000 * 10**18;
+    mapping(address => bool) public faucetClaimed;
+
+    function faucet() external {
+        require(!faucetClaimed[msg.sender], "Faucet already claimed");
+        faucetClaimed[msg.sender] = true;
+        _mint(msg.sender, FAUCET_AMOUNT);
+    }
 }
  
 /// @notice Multi-tier commit-reveal arbitrator: stake-weighted draw without replacement, doubling fees,
@@ -524,6 +535,10 @@ contract JurorCourt is IArbitrator, ReentrancyGuard, Ownable {
         inPool[juror] = false;
     }
  
+    function jurorPoolSize() external view returns (uint256) {
+        return jurorPool.length;
+    }
+
     function currentPhase(uint256 disputeID) external view returns (Phase phase, uint256 round, uint256 deadline) {
         DisputeRecord storage d = _get(disputeID);
         round = d.currentRound;

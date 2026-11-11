@@ -234,7 +234,9 @@ async def test_profile_update_and_public_lookup(api):
     assert response.json()["email"] == "alice@example.com"
 
     public = await api.get(f"/api/v1/users/{address(2).lower()}", as_=3)
-    assert public.status_code == 200 and public.json() == {"wallet_address": address(2), "username": "alice_dev"}
+    card = public.json()
+    assert public.status_code == 200 and card["wallet_address"] == address(2) and card["username"] == "alice_dev"
+    assert "email" not in card and card["name"] == "alice_dev"
 
     cleared = await api.http.patch("/api/v1/users/me", headers=await api.headers(2), json={"email": None})
     assert cleared.json()["email"] is None and cleared.json()["username"] == "alice_dev"

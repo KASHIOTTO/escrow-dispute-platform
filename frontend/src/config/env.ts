@@ -1,64 +1,42 @@
-import { getAddress, isAddress, zeroAddress, type Address } from 'viem'
-import { arbitrumSepolia, foundry } from 'wagmi/chains'
-
-/** Anvil's deterministic first deployment from account #0 (see contracts/script/Deploy.s.sol). */
-export const ANVIL_DEFAULT_ESCROW_ADDRESS: Address = '0x5FbDB2315678afecb367f032d93F642f64180aa3'
-export const ANVIL_DEFAULT_JURY_TOKEN_ADDRESS: Address = '0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512'
-export const ANVIL_DEFAULT_COURT_ADDRESS: Address = '0x9fE46736679d2D9a65F0992F2272dE9f3c7fa6e0'
-
-/** Anvil's default, publicly known dev accounts (#0 client persona, #1 contractor persona in E2E). */
-export const ANVIL_ACCOUNTS = [
-  '0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266',
-  '0x70997970C51812dc3A010C7d01b50e0d17dc79C8',
-  '0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC',
-  '0x90F79bf6EB2c4f870365E785982E1f101E93b906',
-  '0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65',
-  '0x9965507D1a55bcC2695C58ba16FB37d819B0A4dc',
-  '0x976EA74026E726554dB657fA54763abd0C3a0aa9',
-  '0x14dC79964da2C08b23698B3D3cc7Ca32193d9955',
-  '0x23618e81E3f5cdF7f54C3d65f7FBc0aBf5B21E8f',
-  '0xa0Ee7A142d267C1f36714E4a8F75612F20a79720',
-] as const satisfies readonly Address[]
-
-const configErrors: string[] = []
-
-const chain = import.meta.env.VITE_CHAIN === 'arbitrumSepolia' ? arbitrumSepolia : foundry
-
-function readAddress(name: string, raw: string | undefined, fallback?: Address): Address {
-  const value = raw?.trim()
-  if (value && isAddress(value)) return getAddress(value)
-  if (!value && fallback) return fallback
-  configErrors.push(value ? `${name} is not a valid address: "${value}"` : `${name} is not set`)
-  return zeroAddress
-}
+import type { Address } from 'viem'
 
 const trimSlash = (url: string) => url.replace(/\/+$/, '')
 
+/** Anvil's deterministic deployment from account #0 (contracts/script/Deploy.s.sol). */
+export const DEFAULT_ESCROW_ADDRESS: Address = '0x5FbDB2315678afecb367f032d93F642f64180aa3'
+export const DEFAULT_JURY_TOKEN_ADDRESS: Address = '0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512'
+
 export const env = {
-  chain,
   apiUrl: trimSlash(import.meta.env.VITE_API_URL?.trim() || 'http://localhost:8000'),
-  escrowAddress: readAddress(
-    'VITE_CONTRACT_ADDRESS',
-    import.meta.env.VITE_CONTRACT_ADDRESS,
-    chain.id === foundry.id ? ANVIL_DEFAULT_ESCROW_ADDRESS : undefined,
-  ),
-  juryTokenAddress: readAddress(
-    'VITE_JURY_TOKEN_ADDRESS',
-    import.meta.env.VITE_JURY_TOKEN_ADDRESS,
-    chain.id === foundry.id ? ANVIL_DEFAULT_JURY_TOKEN_ADDRESS : undefined,
-  ),
-  courtAddress: readAddress(
-    'VITE_COURT_ADDRESS',
-    import.meta.env.VITE_COURT_ADDRESS,
-    chain.id === foundry.id ? ANVIL_DEFAULT_COURT_ADDRESS : undefined,
-  ),
-  defaultArbitrator: readAddress('VITE_ARBITRATOR_ADDRESS', import.meta.env.VITE_ARBITRATOR_ADDRESS, zeroAddress),
-  courtFromBlock: /^\d+$/.test(import.meta.env.VITE_COURT_DEPLOY_BLOCK?.trim() ?? '')
-    ? BigInt(import.meta.env.VITE_COURT_DEPLOY_BLOCK.trim())
-    : undefined,
-  ipfsGatewayUrl: trimSlash(import.meta.env.VITE_IPFS_GATEWAY_URL?.trim() || 'https://gateway.pinata.cloud'),
-  e2e: import.meta.env.VITE_E2E === 'true',
-  configErrors,
+  rpcUrl: import.meta.env.VITE_RPC_URL_ANVIL?.trim() || 'http://127.0.0.1:8545',
 } as const
 
-export const ipfsGatewayLink = (cid: string) => `${env.ipfsGatewayUrl}/ipfs/${cid}`
+/**
+ * Anvil's public development wallets (the node is started with 40). On the local chain the app can act as any of
+ * them without a browser wallet: the node holds their keys and signs. Never use these on a real network.
+ */
+export const ANVIL_ACCOUNTS: readonly Address[] = [
+  '0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266', '0x70997970C51812dc3A010C7d01b50e0d17dc79C8',
+  '0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC', '0x90F79bf6EB2c4f870365E785982E1f101E93b906',
+  '0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65', '0x9965507D1a55bcC2695C58ba16FB37d819B0A4dc',
+  '0x976EA74026E726554dB657fA54763abd0C3a0aa9', '0x14dC79964da2C08b23698B3D3cc7Ca32193d9955',
+  '0x23618e81E3f5cdF7f54C3d65f7FBc0aBf5B21E8f', '0xa0Ee7A142d267C1f36714E4a8F75612F20a79720',
+  '0xBcd4042DE499D14e55001CcbB24a551F3b954096', '0x71bE63f3384f5fb98995898A86B02Fb2426c5788',
+  '0xFABB0ac9d68B0B445fB7357272Ff202C5651694a', '0x1CBd3b2770909D4e10f157cABC84C7264073C9Ec',
+  '0xdF3e18d64BC6A983f673Ab319CCaE4f1a57C7097', '0xcd3B766CCDd6AE721141F452C550Ca635964ce71',
+  '0x2546BcD3c84621e976D8185a91A922aE77ECEc30', '0xbDA5747bFD65F08deb54cb465eB87D40e51B197E',
+  '0xdD2FD4581271e230360230F9337D5c0430Bf44C0', '0x8626f6940E2eb28930eFb4CeF49B2d1F2C9C1199',
+  '0x09DB0a93B389bEF724429898f539AEB7ac2Dd55f', '0x02484cb50AAC86Eae85610D6f4Bf026f30f6627D',
+  '0x08135Da0A343E492FA2d4282F2AE34c6c5CC1BbE', '0x5E661B79FE2D3F6cE70F5AAC07d8Cd9abb2743F1',
+  '0x61097BA76cD906d2ba4FD106E757f7Eb455fc295', '0xDf37F81dAAD2b0327A0A50003740e1C935C70913',
+  '0x553BC17A05702530097c3677091C5BB47a3a7931', '0x87BdCE72c06C21cd96219BD8521bDF1F42C78b5e',
+  '0x40Fc963A729c542424cD800349a7E4Ecc4896624', '0x9DCCe783B6464611f38631e6C851bf441907c710',
+  '0x1BcB8e569EedAb4668e55145Cfeaf190902d3CF2', '0x8263Fce86B1b78F95Ab4dae11907d8AF88f841e7',
+  '0xcF2d5b3cBb4D7bF04e3F7bFa8e27081B52191f91', '0x86c53Eb85D0B7548fea5C4B4F82b4205C8f6Ac18',
+  '0x1aac82773CB722166D7dA0d5b0FA35B0307dD99D', '0x2f4f06d218E426344CFE1A83D53dAd806994D325',
+  '0x1003ff39d25F2Ab16dBCc18EcE05a9B6154f65F4', '0x9eAF5590f2c84912A08de97FA28d0529361Deb9E',
+  '0x11e8F3eA3C6FcF12EcfF2722d75CEFC539c51a1C', '0x7D86687F980A56b832e9378952B738b614A99dc6',
+]
+
+export const isDevWallet = (address: string | undefined) =>
+  !!address && ANVIL_ACCOUNTS.some((a) => a.toLowerCase() === address.toLowerCase())
