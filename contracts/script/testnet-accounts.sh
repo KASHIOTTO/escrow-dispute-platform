@@ -22,7 +22,7 @@ WALLETS=.testnet-wallets.env
 send() { cast send --rpc-url "$RPC_URL" "$@" >/dev/null; }
 
 new_key() {  # prints a fresh private key
-  cast wallet new | awk '/Private key/ {print $3}'
+  cast wallet new 2>&1 | awk '/Private key/ {print $3}'
 }
 touch "$WALLETS"
 . "./$WALLETS"
