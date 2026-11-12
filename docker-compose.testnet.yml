@@ -1,0 +1,111 @@
+# Pact against a public testnet: no local chain, no demo data. Contracts are deployed separately
+# (contracts/script/deploy-testnet.sh); see docs/deployment.md.
+#
+#   docker compose -f docker-compose.testnet.yml --env-file .env.testnet up --build -d
+#
+# Put an HTTPS reverse proxy (Caddy, nginx) in front of ports 5173 and 8000 for a public URL.
+services:
+  db:
+    image: postgres:15
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: escrow_user
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD}
+      POSTGRES_DB: escrow_db
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U escrow_user -d escrow_db"]
+      interval: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      retries: 10
+
+  migrate:
+    build: ./backend
+    command: python -m app.db.init
+    depends_on:
+      db:
+        condition: service_healthy
+    environment: &backend-env
+      DATABASE_URL: postgresql+asyncpg://escrow_user:${DB_PASSWORD}@db:5432/escrow_db
+      REDIS_URL: redis://redis:6379/0
+      RPC_URL: ${RPC_URL:?set RPC_URL}
+      CHAIN_ID: ${CHAIN_ID:?set CHAIN_ID}
+      ESCROW_CONTRACT_ADDRESS: ${ESCROW_CONTRACT_ADDRESS:?set ESCROW_CONTRACT_ADDRESS}
+      JURY_TOKEN_ADDRESS: ${JURY_TOKEN_ADDRESS:?set JURY_TOKEN_ADDRESS}
+      COURT_ADDRESSES: ${COURT_ADDRESSES:?set COURT_ADDRESSES}
+      INDEXER_START_BLOCK: ${INDEXER_START_BLOCK:?set INDEXER_START_BLOCK}
+      INDEXER_POLL_INTERVAL_SECONDS: "3"
+      INDEXER_BLOCK_BATCH_SIZE: "1000"
+      KEEPER_POLL_INTERVAL_SECONDS: "5"
+      KEEPER_BLOCK_BATCH_SIZE: "1000"
+      KEEPER_PRIVATE_KEY: ${KEEPER_PRIVATE_KEY:?set KEEPER_PRIVATE_KEY}
+      DEMO_MODE: "false"
+      IPFS_MOCK: ${IPFS_MOCK:-false}
+      PINATA_JWT: ${PINATA_JWT:-}
+      IPFS_CACHE_DIR: /data/ipfs-cache
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET}
+      SIWE_DOMAINS: ${PUBLIC_HOST}
+      SIWE_CHAIN_IDS: ${CHAIN_ID}
+      CORS_ORIGINS: ${PUBLIC_APP_URL}
+
+  backend:
+    build: ./backend
+    restart: unless-stopped
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --proxy-headers
+    ports:
+      - "8000:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    environment: *backend-env
+    volumes:
+      - ipfscache:/data/ipfs-cache
+
+  indexer:
+    build: ./backend
+    restart: unless-stopped
+    command: python -m app.indexer.worker
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment: *backend-env
+
+  keeper:
+    build: ./backend
+    restart: unless-stopped
+    command: python -m app.keepers --role all
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    environment: *backend-env
+
+  frontend:
+    build: ./frontend
+    restart: unless-stopped
+    # Production build served by Vite's static preview server. VITE_* values are baked in at build time.
+    command: sh -c "npm run build && npx vite preview --host 0.0.0.0 --port 5173 --strictPort"
+    ports:
+      - "5173:5173"
+    environment:
+      VITE_API_URL: ${PUBLIC_API_URL}
+      VITE_RPC_URL_ARBITRUM_SEPOLIA: ${RPC_URL}
+
+volumes:
+  pgdata:
+  redisdata:
+  ipfscache:

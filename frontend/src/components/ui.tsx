@@ -4,7 +4,8 @@ import { fileUrl, type Json } from '../lib/api'
 import { countdown, ethLabel, fileSize, stateLabel } from '../lib/format'
 import { useNow } from '../lib/hooks'
 
-const AVATAR_COLORS = ['#466BF5', '#716DF5', '#1E8E7E', '#C2477E', '#F0764A', '#0F6E9C', '#8A46F5', '#4A5578']
+// Initials avatars use the logo's blues and violets; uploaded photos are shown as they are.
+const AVATAR_COLORS = ['#466BF5', '#716DF5', '#5A7CF7', '#8A86F7', '#3A5BE0', '#6A5FE0', '#849EF7', '#A1A5FA']
 
 export function Avatar({ user, size = 36 }: { user: Json; size?: number }) {
   const name: string = user?.name || user?.username || user?.wallet_address || '?'

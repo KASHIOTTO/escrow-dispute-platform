@@ -12,7 +12,7 @@ that category of work.
 | Web app | React 18, wagmi/viem, React Query, Vite | `frontend/` |
 | Browser tests | Playwright | `e2e/` |
 
-More detail: [docs/architecture.md](docs/architecture.md), [docs/api-reference.md](docs/api-reference.md),
+More detail: [docs/architecture.md](docs/architecture.md), [docs/deployment.md](docs/deployment.md) (public testnet), [docs/api-reference.md](docs/api-reference.md),
 [docs/keepers.md](docs/keepers.md), [docs/test-plan-backend.md](docs/test-plan-backend.md).
 
 ## Run it
@@ -34,15 +34,16 @@ chain, creates the database and seeds demo data. It is ready when the log shows
 | http://localhost:5173 | Pact |
 | http://localhost:8000/docs | API documentation (try requests with the Authorize button) |
 
-Use `localhost`, not `127.0.0.1`, in the address bar.
+Use `localhost`, not `127.0.0.1`, in the address bar. The site is dark by default; the ☀ / ☾ button in the
+header switches to light mode (remembered per browser).
 
 **Stop and resume.** `Ctrl+C` or `docker compose down` stops everything and keeps the data: accounts, orders,
 messages, the chain and uploaded files are all still there after `docker compose up`.
 **Start over.** `docker compose down -v` wipes the database, the chain and the files together; the next start
 deploys and seeds from scratch.
 
-**Coming from an older checkout?** Run `docker compose down -v` once before the first `up --build`: the
-contracts, the database schema and the frontend's dependencies all changed.
+**Coming from an older checkout?** Run `docker compose down -v` once before the first `up --build` so the demo
+data (including the listing covers) is regenerated.
 
 ### Your existing .env
 

@@ -8,6 +8,26 @@ import { dismiss, toast, useToasts } from '../lib/toast'
 import { DemoSwitcher } from './DemoAccounts'
 import { Avatar } from './ui'
 
+function ThemeToggle() {
+  const [light, setLight] = useState(() => document.documentElement.dataset.theme === 'light')
+  const toggle = () => {
+    const next = !light
+    setLight(next)
+    if (next) document.documentElement.dataset.theme = 'light'
+    else delete document.documentElement.dataset.theme
+    try {
+      localStorage.setItem('pact.theme', next ? 'light' : 'dark')
+    } catch {
+      /* preference lasts for this page only */
+    }
+  }
+  return (
+    <button className="icon-button theme-toggle" onClick={toggle} aria-label={light ? 'Switch to dark mode' : 'Switch to light mode'} title={light ? 'Dark mode' : 'Light mode'}>
+      {light ? '☾' : '☀'}
+    </button>
+  )
+}
+
 export function Logo() {
   return (
     <Link to="/" className="logo" aria-label="Pact home">
@@ -165,6 +185,7 @@ export default function Layout({ children }: { children: ReactNode }) {
           <SearchBox />
           <nav className="topnav" aria-label="Main">
             <NavLink to="/search">Explore</NavLink>
+            <ThemeToggle />
             {user ? (
               <>
                 <NavLink to="/orders">Orders{summary?.open_orders ? <span className="pill">{summary.open_orders}</span> : null}</NavLink>
