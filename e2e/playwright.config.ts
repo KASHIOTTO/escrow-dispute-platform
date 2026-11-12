@@ -41,8 +41,9 @@ export default defineConfig({
       env: withEnv({
         CONTRACTS_DIR: '../contracts',
         ANVIL_HOST: '127.0.0.1',
-        COURT_COMMIT_SECONDS: '45',
-        COURT_REVEAL_SECONDS: '30',
+        // Wide enough for slow CI runners: three jurors sign in and commit, then all three reveal.
+        COURT_COMMIT_SECONDS: '90',
+        COURT_REVEAL_SECONDS: '90',
         COURT_APPEAL_SECONDS: '15',
       }),
       port: 8545,

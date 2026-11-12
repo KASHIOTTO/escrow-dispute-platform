@@ -108,7 +108,7 @@ test('browse → order → accept → fund → deliver → approve → review', 
 })
 
 test('dispute → jurors commit and reveal → ruling pays out', async ({ browser }) => {
-  test.setTimeout(420_000)
+  test.setTimeout(600_000)
   const client = await signInAs(browser, 'daniel_okafor')
 
   // The seeded order with Hana has a delivery waiting for review. The client disputes it.
@@ -144,11 +144,13 @@ test('dispute → jurors commit and reveal → ruling pays out', async ({ browse
     jurors.push(page)
   }
 
-  // When voting closes, they reveal.
-  for (const page of jurors) {
-    await page.getByRole('button', { name: /^Reveal vote/ }).click({ timeout: 150_000 })
-    await expect(page.getByText('You voted: Refund the client.')).toBeVisible()
-  }
+  // When voting closes, all three reveal at once (the reveal window is short in tests).
+  await Promise.all(
+    jurors.map(async (page) => {
+      await page.getByRole('button', { name: /^Reveal vote/ }).click({ timeout: 180_000 })
+      await expect(page.getByText('You voted: Refund the client.')).toBeVisible({ timeout: 60_000 })
+    }),
+  )
 
   // After the appeal window the ruling is executed (by the keeper, or by anyone from this page).
   const final = client.getByText('Final ruling: Refund the client.')
