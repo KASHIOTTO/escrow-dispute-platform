@@ -6,14 +6,16 @@
 #   export DEPLOYER_PRIVATE_KEY=0x...          # a throwaway key funded with test ETH; never a real wallet
 #   contracts/script/deploy-testnet.sh
 #
-# Court timers default to 1 hour / 1 hour / 30 minutes; override with COURT_COMMIT_SECONDS etc.
+# Defaults suit a live demo: votes 5 min, reveals 5 min, appeals 3 min, arbitration fee 0.0001 ETH.
+# Override with COURT_COMMIT_SECONDS, COURT_REVEAL_SECONDS, COURT_APPEAL_SECONDS, COURT_FEE_WEI.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 : "${TESTNET_RPC_URL:?set TESTNET_RPC_URL}"
 : "${DEPLOYER_PRIVATE_KEY:?set DEPLOYER_PRIVATE_KEY}"
-export COURT_COMMIT_SECONDS="${COURT_COMMIT_SECONDS:-3600}"
-export COURT_REVEAL_SECONDS="${COURT_REVEAL_SECONDS:-3600}"
-export COURT_APPEAL_SECONDS="${COURT_APPEAL_SECONDS:-1800}"
+export COURT_COMMIT_SECONDS="${COURT_COMMIT_SECONDS:-300}"
+export COURT_REVEAL_SECONDS="${COURT_REVEAL_SECONDS:-300}"
+export COURT_APPEAL_SECONDS="${COURT_APPEAL_SECONDS:-180}"
+export COURT_FEE_WEI="${COURT_FEE_WEI:-100000000000000}"
 
 CHAIN_ID=$(cast chain-id --rpc-url "$TESTNET_RPC_URL")
 echo "Deploying to chain $CHAIN_ID ..."
@@ -32,6 +34,7 @@ token = next(a for n, a in created if n == "JuryToken")
 courts = [a for n, a in created if n == "JurorCourt"]
 keys = ["design", "tech", "media", "writing", "business"]
 print("\n# ---- paste into .env.testnet ----")
+print(f"DEPLOYER_ADDRESS={checksum(run['transactions'][0]['transaction']['from'])}")
 print(f"CHAIN_ID={sys.argv[2]}")
 print(f"ESCROW_CONTRACT_ADDRESS={escrow}")
 print(f"JURY_TOKEN_ADDRESS={token}")

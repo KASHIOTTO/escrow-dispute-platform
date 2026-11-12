@@ -1,6 +1,6 @@
 import type { Abi, Address, Hex, TransactionReceipt } from 'viem'
 import { createSiweMessage } from 'viem/siwe'
-import { connect, getConnections, signMessage, switchChain, waitForTransactionReceipt, writeContract } from 'wagmi/actions'
+import { connect, getConnections, getPublicClient, signMessage, switchChain, waitForTransactionReceipt, writeContract } from 'wagmi/actions'
 import { config } from '../config/wagmi'
 import { isDevWallet } from '../config/env'
 import { api, get, writeSession, type Json } from './api'
@@ -66,7 +66,11 @@ export interface TxRequest {
   functionName: string
   args?: readonly unknown[]
   value?: bigint
-  gas?: bigint
+  /**
+   * Juror draws and payouts loop over jurors and depend on the block they land in, so the wallet's estimate can
+   * come up short. With padGas the estimate is doubled.
+   */
+  padGas?: boolean
 }
 
 /** Send a transaction as `from` and wait until it is mined. Throws with the revert reason when it fails. */
@@ -75,8 +79,15 @@ export async function sendTx(from: string, request: TxRequest): Promise<Transact
   if (!usesDevWallet(from)) await switchChain(config, { chainId: chainId as 31337, connector }).catch(() => undefined)
   let hash: Hex
   try {
+    const { padGas, ...call } = request
+    let gas: bigint | undefined
+    if (padGas) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const estimate = await getPublicClient(config, { chainId: chainId as 31337 })!.estimateContractGas({ ...(call as any), account: from as Address })
+      gas = estimate * 2n
+    }
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    hash = await writeContract(config, { ...(request as any), account: from as Address, connector, chainId: chainId as 31337 })
+    hash = await writeContract(config, { ...(call as any), gas, account: from as Address, connector, chainId: chainId as 31337 })
   } catch (error) {
     throw new Error(readable(error))
   }

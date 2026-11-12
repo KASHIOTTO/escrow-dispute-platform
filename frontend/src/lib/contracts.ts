@@ -8,9 +8,6 @@ import { activeChainId } from './wallet'
 
 export { jurorCourtAbi, juryTokenAbi, milestoneEscrowAbi }
 
-/** Draws and settlements loop over jurors, so wallets' gas estimates can come up short: give these a fixed budget. */
-export const DISPUTE_GAS = 3_000_000n
-
 const BASE58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
 
 /** CIDv0 ("Qm...") to the 32-byte sha-256 digest the escrow contract stores. */

@@ -3,7 +3,7 @@ import { Link, useParams } from 'react-router-dom'
 import { formatEther, parseEther, type Address, type Hex } from 'viem'
 import { Badge, Countdown, Empty, ErrorNote, Field, FileChip, Money, Spinner, UserLink } from '../components/ui'
 import { fileUrl, post, uploadFile, type Json } from '../lib/api'
-import { DISPUTE_GAS, appealCost, hashVote, jurorCourtAbi, jurorPosition, juryTokenAbi, milestoneEscrowAbi, pendingWithdrawal, tokenPosition } from '../lib/contracts'
+import { appealCost, hashVote, jurorCourtAbi, jurorPosition, juryTokenAbi, milestoneEscrowAbi, pendingWithdrawal, tokenPosition } from '../lib/contracts'
 import { RULINGS, dateTime, ethLabel, plural, shortAddress } from '../lib/format'
 import { useAction, useApi, useNow } from '../lib/hooks'
 import { useSession } from '../lib/session'
@@ -199,11 +199,11 @@ export function DisputePage() {
   const stepIndex = PHASES.findIndex(([key]) => key === (phase === 'EXECUTION' ? 'RESOLVED' : phase))
   const tally = round ? [1, 2, 3].map((n) => round.jurors.filter((j: Json) => j.vote_choice === n).reduce((sum: number, j: Json) => sum + j.drawn_votes, 0)) : [0, 0, 0]
   const appeal = () => act.run('appeal', async (send) => {
-    await send({ address: court, abi: jurorCourtAbi, functionName: 'appeal', args: [BigInt(dispute.arbitrator_dispute_id), '0x'], value: cost!, gas: DISPUTE_GAS })
+    await send({ address: court, abi: jurorCourtAbi, functionName: 'appeal', args: [BigInt(dispute.arbitrator_dispute_id), '0x'], value: cost!, padGas: true })
     return 'Appeal filed. A larger jury has been drawn.'
   })
   const execute = () => act.run('execute', async (send) => {
-    await send({ address: court, abi: jurorCourtAbi, functionName: 'executeRuling', args: [BigInt(dispute.arbitrator_dispute_id)], gas: DISPUTE_GAS })
+    await send({ address: court, abi: jurorCourtAbi, functionName: 'executeRuling', args: [BigInt(dispute.arbitrator_dispute_id)], padGas: true })
     return 'Ruling executed'
   })
   return (

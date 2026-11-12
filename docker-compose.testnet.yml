@@ -4,6 +4,8 @@
 #   docker compose -f docker-compose.testnet.yml --env-file .env.testnet up --build -d
 #
 # Put an HTTPS reverse proxy (Caddy, nginx) in front of ports 5173 and 8000 for a public URL.
+name: pact-testnet  # separate volumes from the local demo stack
+
 services:
   db:
     image: postgres:15
@@ -51,7 +53,7 @@ services:
       KEEPER_BLOCK_BATCH_SIZE: "1000"
       KEEPER_PRIVATE_KEY: ${KEEPER_PRIVATE_KEY:?set KEEPER_PRIVATE_KEY}
       DEMO_MODE: "false"
-      IPFS_MOCK: ${IPFS_MOCK:-false}
+      IPFS_MOCK: ${IPFS_MOCK:-true}
       PINATA_JWT: ${PINATA_JWT:-}
       IPFS_CACHE_DIR: /data/ipfs-cache
       JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET}

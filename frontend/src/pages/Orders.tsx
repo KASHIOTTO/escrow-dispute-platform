@@ -4,7 +4,7 @@ import type { Address } from 'viem'
 import { MilestoneRows, emptyMilestone, milestonePayload, type MilestoneDraft } from '../components/MilestoneRows'
 import { Badge, Countdown, Empty, ErrorNote, Field, FileChip, Modal, Money, Spinner, StarPicker, Stars, Tabs, UserLink } from '../components/ui'
 import { api, fileUrl, post, type Json } from '../lib/api'
-import { DISPUTE_GAS, arbitrationCost, cidToBytes32, milestoneEscrowAbi } from '../lib/contracts'
+import { arbitrationCost, cidToBytes32, milestoneEscrowAbi } from '../lib/contracts'
 import { dateTime, ethLabel, plural, shortAddress, stateLabel } from '../lib/format'
 import { useAction, useApi } from '../lib/hooks'
 import { useSession } from '../lib/session'
@@ -138,7 +138,7 @@ function DisputeModal({ order, item, onClose, act }: { order: Json; item: Json; 
   const [failed, setFailed] = useState<string | null>(null)
   if (fee === null && !failed) arbitrationCost(order.arbitrator_address).then(setFee).catch((e) => setFailed(String(e.shortMessage ?? e.message ?? e)))
   const raise = () => act.run('dispute', async (send) => {
-    await send({ address: site.escrow_address, abi: milestoneEscrowAbi, functionName: 'raiseDispute', value: fee!, gas: DISPUTE_GAS,
+    await send({ address: site.escrow_address, abi: milestoneEscrowAbi, functionName: 'raiseDispute', value: fee!, padGas: true,
       args: [BigInt(order.agreement.onchain_agreement_id), BigInt(item.position)] })
     onClose()
     return 'Dispute opened. A jury has been drawn; add your evidence on the dispute page.'
