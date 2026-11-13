@@ -6,13 +6,17 @@ import { useSession } from './session'
 import { toast } from './toast'
 import { readable, sendTx, waitForIndexer, type TxRequest } from './wallet'
 
-/** GET a JSON endpoint; `enabled: false` (or a null path) skips it. */
-export function useApi<T = Json>(path: string | null, options: { enabled?: boolean; refetchInterval?: number } = {}) {
+/**
+ * GET a JSON endpoint; `enabled: false` (or a null path) skips it. `background: true` keeps `refetchInterval`
+ * polling while the tab is hidden: deadlines (court phases, settlement times) change state without any event.
+ */
+export function useApi<T = Json>(path: string | null, options: { enabled?: boolean; refetchInterval?: number; background?: boolean } = {}) {
   return useQuery<T>({
     queryKey: ['api', path],
     queryFn: () => get<T>(path!),
     enabled: path !== null && options.enabled !== false,
     refetchInterval: options.refetchInterval,
+    refetchIntervalInBackground: options.background ?? false,
     retry: (count, error) => count < 1 && (error as { status?: number }).status === undefined,
   })
 }

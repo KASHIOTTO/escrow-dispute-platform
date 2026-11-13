@@ -130,9 +130,10 @@ test('dispute → jurors commit and reveal → ruling pays out', async ({ browse
   await client.getByRole('button', { name: 'Submit evidence' }).click()
   await expect(client.locator('.deliverable', { hasText: 'Brief asked for a sunrise' })).toContainText('on-chain')
 
-  // Three jurors were drawn. Each signs in, reads the case and commits a hidden vote.
-  const jurorNames = await client.locator('.jurors .user-name').allTextContents()
-  expect(jurorNames).toHaveLength(3)
+  // Three seats were drawn (stake-weighted, so one juror can hold two). Each drawn juror signs in, reads the
+  // case and commits a hidden vote.
+  const jurorNames = [...new Set(await client.locator('.jurors .user-name').allTextContents())]
+  expect(jurorNames.length).toBeGreaterThanOrEqual(2)
   const jurors: Page[] = []
   for (const name of jurorNames) {
     const page = await signInAs(browser, accounts.find((a) => a.name === name)!.username)
@@ -144,10 +145,16 @@ test('dispute → jurors commit and reveal → ruling pays out', async ({ browse
     jurors.push(page)
   }
 
-  // When voting closes, all three reveal at once (the reveal window is short in tests).
+  // When voting closes (by the clock: no event announces it), all three reveal at once. Reloading while
+  // waiting keeps the test independent of how the browser throttles background tabs.
   await Promise.all(
     jurors.map(async (page) => {
-      await page.getByRole('button', { name: /^Reveal vote/ }).click({ timeout: 180_000 })
+      const reveal = page.getByRole('button', { name: /^Reveal vote/ })
+      await expect(async () => {
+        if (!(await reveal.isVisible())) await page.reload()
+        await expect(reveal).toBeVisible({ timeout: 8_000 })
+      }).toPass({ timeout: 180_000, intervals: [2_000] })
+      await reveal.click()
       await expect(page.getByText('You voted: Refund the client.')).toBeVisible({ timeout: 60_000 })
     }),
   )
@@ -155,7 +162,10 @@ test('dispute → jurors commit and reveal → ruling pays out', async ({ browse
   // After the appeal window the ruling is executed (by the keeper, or by anyone from this page).
   const final = client.getByText('Final ruling: Refund the client.')
   const executeNow = client.getByRole('button', { name: 'Execute it now' })
-  await expect(final.or(executeNow)).toBeVisible({ timeout: 240_000 })
+  await expect(async () => {
+    if (!(await final.or(executeNow).isVisible())) await client.reload()
+    await expect(final.or(executeNow)).toBeVisible({ timeout: 8_000 })
+  }).toPass({ timeout: 240_000, intervals: [2_000] })
   if (await executeNow.isVisible()) await executeNow.click().catch(() => undefined)
   await expect(final).toBeVisible({ timeout: 60_000 })
   const clientAfter = await balanceOf(account('daniel_okafor').wallet_address)

@@ -278,7 +278,7 @@ function nextStep(order: Json): string {
 
 export function OrderPage() {
   const { id } = useParams()
-  const { data: order, isLoading, error } = useApi(`/orders/${id}`, { refetchInterval: 20_000 })
+  const { data: order, isLoading, error } = useApi(`/orders/${id}`, { refetchInterval: 20_000, background: true })
   const act = useAction()
   const [adding, setAdding] = useState(false)
   const [rows, setRows] = useState<MilestoneDraft[]>([emptyMilestone()])

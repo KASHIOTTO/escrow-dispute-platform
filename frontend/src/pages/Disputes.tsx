@@ -182,7 +182,7 @@ const PHASES: [string, string][] = [['COMMIT', 'Jurors vote'], ['REVEAL', 'Votes
 
 export function DisputePage() {
   const { id } = useParams()
-  const { data: dispute, isLoading, error } = useApi(`/disputes/${id}`, { refetchInterval: 5_000 })
+  const { data: dispute, isLoading, error } = useApi(`/disputes/${id}`, { refetchInterval: 5_000, background: true })
   const act = useAction()
   const [cost, setCost] = useState<bigint | null>(null)
   const phase = dispute?.phase
