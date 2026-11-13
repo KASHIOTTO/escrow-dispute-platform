@@ -18,6 +18,7 @@ from typing import Any
 import httpx
 from sqlalchemy import select, update
 from web3 import AsyncHTTPProvider, AsyncWeb3
+from web3.logs import DISCARD
 from app.api.auth import DEMO_PASSWORD
 from app.auth.passwords import hash_password
 from app.auth.tokens import issue_access_token
@@ -35,6 +36,7 @@ from app.services.ipfs import cache_dir, cache_put, mock_cid
 
 logger = logging.getLogger("pact.seed")
 MARKER = "seed:v1"
+BATCH_GAS = 600_000
 LOCAL_CHAIN_ID = 31337
 DAY = 86400
 
@@ -79,6 +81,38 @@ class Chain:
         if receipt["status"] != 1:
             raise RuntimeError(f"Seed transaction reverted: {fn.fn_name}")
         return receipt
+
+    async def batch(self, calls: list[tuple[Any, str, int]]) -> list[Any]:
+        """Send many transactions and mine them together.
+
+        One block per transaction would push the chain's clock ahead of real time (recent Anvil versions give
+        every block a later timestamp than its parent, so hundreds of blocks mined within seconds end up minutes
+        in the future), and every deadline on the chain would then run late by that much.
+        """
+        await self.w3.provider.make_request("evm_setAutomine", [False])
+        try:
+            # Explicit gas: later calls depend on earlier ones that are still pending, so they cannot be estimated.
+            hashes = [await fn.transact({"from": sender, "value": value, "gas": BATCH_GAS})
+                      for fn, sender, value in calls]
+            receipts: dict[int, Any] = {}
+            for _ in range(len(calls) + 5):  # a block holds ~50 of these; mine until all are in
+                await self.w3.provider.make_request("evm_mine", [])
+                for index, tx_hash in enumerate(hashes):
+                    if index not in receipts:
+                        try:
+                            receipts[index] = await self.w3.eth.get_transaction_receipt(tx_hash)
+                        except Exception:
+                            pass
+                if len(receipts) == len(hashes):
+                    break
+            else:
+                raise RuntimeError("Seed transactions were not mined")
+        finally:
+            await self.w3.provider.make_request("evm_setAutomine", [True])
+        for index, (fn, _sender, _value) in enumerate(calls):
+            if receipts[index]["status"] != 1:
+                raise RuntimeError(f"Seed transaction reverted: {fn.fn_name}")
+        return [receipts[i] for i in range(len(calls))]
 
     async def now(self) -> int:
         return int((await self.w3.eth.get_block("latest"))["timestamp"])
@@ -163,37 +197,51 @@ class Seeder:
     async def stake_jurors(self) -> None:
         deployer = self.chain.accounts[0]
         court_list = courts.courts()
+        calls: list[tuple[Any, str, int]] = []
         for number, persona in enumerate(data.JURORS):
             juror = self.chain.accounts[persona.index]
-            await self.chain.send(self.chain.token.functions.transfer(juror, 5_000 * 10**18), deployer)
+            calls.append((self.chain.token.functions.transfer(juror, 5_000 * 10**18), deployer, 0))
             for position, court in enumerate(court_list):
                 amount = (300 + 100 * ((number + position * 2) % 6)) * 10**18
                 contract = self.chain.w3.eth.contract(address=court.address, abi=COURT_ABI)
-                await self.chain.send(self.chain.token.functions.approve(court.address, amount), juror)
-                await self.chain.send(contract.functions.stake(amount), juror)
+                calls.append((self.chain.token.functions.approve(court.address, amount), juror, 0))
+                calls.append((contract.functions.stake(amount), juror, 0))
+        await self.chain.batch(calls)
         logger.info("%d jurors staked JURY in %d courts", len(data.JURORS), len(court_list))
 
     # --------------------------------------------------------------------------------------------- orders
     async def index(self) -> None:
         await self.indexer.poll_once()
 
-    async def fund(self, order: dict[str, Any], position: int, days: int | None = None) -> int:
-        """Client funds a milestone. Returns the on-chain agreement id."""
+    async def fund_call(self, order: dict[str, Any], position: int) -> tuple[Any, str, int]:
+        """The transaction with which the client funds a milestone."""
         item = next(m for m in order["milestones"] if m["position"] == position)
         client = order["client"]["wallet_address"]
-        deadline = await self.chain.now() + (days or item["delivery_days"]) * DAY
+        deadline = await self.chain.now() + item["delivery_days"] * DAY
         amount = int(item["amount_wei"])
         if order["agreement"] is None:
-            await self.chain.send(self.chain.escrow.functions.openOrder(
+            return (self.chain.escrow.functions.openOrder(
                 order["contractor"]["wallet_address"], order["arbitrator_address"], b"",
                 bytes.fromhex(order["order_ref"][2:]), order["meta_evidence_uri"] or "", deadline), client, amount)
-            return int(await self.chain.escrow.functions.agreementCount().call())
         agreement_id = order["agreement"]["onchain_agreement_id"]
-        await self.chain.send(self.chain.escrow.functions.fundMilestone(agreement_id, position, deadline),
-                              client, amount)
-        return agreement_id
+        return (self.chain.escrow.functions.fundMilestone(agreement_id, position, deadline), client, amount)
+
+    def agreement_id(self, receipt: Any) -> int:
+        """On-chain id of the agreement an openOrder transaction created."""
+        events = self.chain.escrow.events.AgreementCreated().process_receipt(receipt, errors=DISCARD)
+        return int(events[0]["args"]["agreementId"])
+
+    async def fund(self, order: dict[str, Any], position: int) -> int:
+        """Client funds a milestone. Returns the on-chain agreement id."""
+        receipt = await self.chain.send(*await self.fund_call(order, position))
+        return self.agreement_id(receipt) if order["agreement"] is None else order["agreement"]["onchain_agreement_id"]
 
     async def deliver(self, order: dict[str, Any], agreement_id: int, position: int, title: str, note: str) -> None:
+        await self.chain.send(*await self.delivery_call(order, agreement_id, position, title, note))
+
+    async def delivery_call(self, order: dict[str, Any], agreement_id: int, position: int, title: str,
+                            note: str) -> tuple[Any, str, int]:
+        """Upload the deliverable through the API and return the transaction that anchors it."""
         contractor_name = order["contractor"]["username"]
         escrow = self.chain.escrow.address
         url = (f"/api/v1/agreements/{agreement_uuid(self.chain_id, escrow, agreement_id)}/milestones/"
@@ -205,9 +253,8 @@ class Seeder:
                                    files={"file": (f"delivery-{order['order_number']}-{position}.txt",
                                                    io.BytesIO(body), "text/plain")})
         cid = submitted["ipfs_metadata_url"].removeprefix("ipfs://")
-        await self.chain.send(self.chain.escrow.functions.submitMilestone(agreement_id, position,
-                                                                          cid_v0_to_bytes32(cid)),
-                              order["contractor"]["wallet_address"])
+        return (self.chain.escrow.functions.submitMilestone(agreement_id, position, cid_v0_to_bytes32(cid)),
+                order["contractor"]["wallet_address"], 0)
 
     async def approve(self, order: dict[str, Any], agreement_id: int, position: int) -> None:
         await self.chain.send(self.chain.escrow.functions.approveMilestone(agreement_id, position),
@@ -218,19 +265,24 @@ class Seeder:
 
     async def history(self) -> None:
         """Finished orders, so listings and profiles have ratings backed by real escrow history."""
-        started: list[tuple[data.PastOrder, dict[str, Any], int]] = []
+        accepted: list[tuple[data.PastOrder, dict[str, Any]]] = []
         for past in data.PAST_ORDERS:
             service = self.services[past.listing]
             seller = next(l.seller for l in data.LISTINGS if l.key == past.listing)
             order = await self.api("POST", "/api/v1/orders", past.client, json={
                 "service_id": str(service.id), "package_tier": past.tier, "requirements": past.requirements})
             order = await self.api("POST", f"/api/v1/orders/{order['id']}/accept", seller)
-            started.append((past, order, await self.fund(order, 1)))
+            accepted.append((past, order))
+        receipts = await self.chain.batch([await self.fund_call(order, 1) for _past, order in accepted])
+        started = [(past, order, self.agreement_id(receipt)) for (past, order), receipt in zip(accepted, receipts)]
         await self.index()
-        for past, order, agreement_id in started:
-            await self.deliver(order, agreement_id, 1, "Final delivery",
-                               "Everything from the package is included. Thank you for the clear brief!")
-            await self.approve(order, agreement_id, 1)
+        await self.chain.batch([
+            await self.delivery_call(order, agreement_id, 1, "Final delivery",
+                                     "Everything from the package is included. Thank you for the clear brief!")
+            for _past, order, agreement_id in started])
+        await self.chain.batch([
+            (self.chain.escrow.functions.approveMilestone(agreement_id, 1), order["client"]["wallet_address"], 0)
+            for _past, order, agreement_id in started])
         await self.index()
         now = datetime.now(timezone.utc)
         for past, order, _agreement_id in started:
@@ -405,6 +457,9 @@ async def seed() -> int:
                                                              Notification.read_at.is_(None))
                                   .values(read_at=live_from))
             session.add(ChainCursor(name=MARKER, block_number=await w3.eth.block_number))
+        latest = await w3.eth.get_block("latest")
+        logger.info("Chain is at block %d, its clock %+.0fs from real time", latest["number"],
+                    latest["timestamp"] - datetime.now(timezone.utc).timestamp())
     finally:
         app.dependency_overrides.pop(get_meta_pinner, None)
         app.dependency_overrides.pop(get_ipfs_pinner, None)
