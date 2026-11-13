@@ -1,8 +1,15 @@
 """Keeper scheduler: turns deadline-setting contract events into delayed BullMQ jobs.
 
-* MilestoneFunded(agreementId, milestoneId, amount, deadline)  -> milestone.default_settlement at the deadline
-* PhaseChanged(disputeId, round, phase, deadline), timed phase -> dispute.phase_transition at the deadline
-* PhaseChanged(..., REVEAL, deadline)                          -> also dispute.slash_unrevealed at the deadline
+Escrow (MilestoneEscrow)
+* MilestoneFunded / MilestoneDeadlineExtended -> milestone.default_settlement at the delivery deadline
+  (nothing delivered: the client is refunded)
+* MilestoneSubmitted -> milestone.default_settlement when the review period ends (no answer from the client: the
+  contractor is paid)
+
+Court (JurorCourt), once per round, on JurorsDrawn
+* dispute.phase_transition at the commit deadline  (announces REVEAL)
+* dispute.phase_transition at the reveal deadline  (announces APPEAL and slashes jurors who did not reveal)
+* dispute.execute_ruling when the appeal window closes (final ruling, juror rewards, escrow payout)
 
 The block cursor lives in Redis next to the queue, so a restarted scheduler resumes where it stopped; deterministic
 job ids make re-scans harmless, and the processor re-checks the chain before acting.
@@ -14,14 +21,18 @@ import time
 from typing import Any
 from bullmq import Queue
 from web3 import AsyncWeb3
-from app.chain.abi import COURT_ABI, ESCROW_ABI, ESCROW_EVENTS, COURT_EVENTS, TIMED_PHASES, phase_name, topic0
+from app.chain.abi import ALL_COURT_EVENTS, COURT_ABI, ESCROW_ABI, ESCROW_EVENTS, topic0
 from app.keepers import jobs
 from app.keepers.settings import KeeperSettings
 
 logger = logging.getLogger("escrow.keepers.scheduler")
 
 FUNDED_TOPIC = topic0(ESCROW_EVENTS["MilestoneFunded"])
-PHASE_TOPIC = topic0(COURT_EVENTS["PhaseChanged"])
+EXTENDED_TOPIC = topic0(ESCROW_EVENTS["MilestoneDeadlineExtended"])
+SUBMITTED_TOPIC = topic0(ESCROW_EVENTS["MilestoneSubmitted"])
+JURORS_DRAWN = next(e for e in ALL_COURT_EVENTS if e["name"] == "JurorsDrawn")
+DRAWN_TOPIC = topic0(JURORS_DRAWN)
+ESCROW_TOPICS = (FUNDED_TOPIC, EXTENDED_TOPIC, SUBMITTED_TOPIC)
 KEEP_COMPLETED = {"age": 7 * 24 * 3600, "count": 10_000}
 KEEP_FAILED = {"age": 30 * 24 * 3600}
 
@@ -69,7 +80,7 @@ class KeeperScheduler:
         from_block = self.settings.start_block if last is None else last + 1
         scheduled = 0
         addresses = [self.escrow_address, *self.court_addresses]
-        topics = [FUNDED_TOPIC] + ([PHASE_TOPIC] if self.court_addresses else [])
+        topics = [*ESCROW_TOPICS] + ([DRAWN_TOPIC] if self.court_addresses else [])
         while from_block <= head:
             to_block = min(from_block + self.settings.batch_size - 1, head)
             logs = await self.w3.eth.get_logs({"address": addresses if len(addresses) > 1 else addresses[0],
@@ -84,19 +95,29 @@ class KeeperScheduler:
         topic = AsyncWeb3.to_hex(log["topics"][0]).lower()
         source = AsyncWeb3.to_checksum_address(log["address"])
         chain_id = await self.chain_id()
-        if topic == FUNDED_TOPIC and source == self.escrow_address:
-            args = self.escrow.events.MilestoneFunded().process_log(log)["args"]
+        if source == self.escrow_address and topic in (FUNDED_TOPIC, EXTENDED_TOPIC):
+            event = self.escrow.events.MilestoneFunded if topic == FUNDED_TOPIC \
+                else self.escrow.events.MilestoneDeadlineExtended
+            args = event().process_log(log)["args"]
             return await self._add(*jobs.default_settlement(
                 chain_id, source, int(args["agreementId"]), int(args["milestoneId"]), int(args["deadline"])))
-        if topic == PHASE_TOPIC and source in self.court_addresses:
-            args = self.court.events.PhaseChanged().process_log(log)["args"]
-            phase, deadline = phase_name(int(args["phase"])), int(args["deadline"])
-            if phase not in TIMED_PHASES or deadline == 0:
+        if source == self.escrow_address and topic == SUBMITTED_TOPIC:
+            args = self.escrow.events.MilestoneSubmitted().process_log(log)["args"]
+            agreement_id, milestone_id = int(args["agreementId"]), int(args["milestoneId"])
+            # End of the review period as the contract sees it now (0: already approved, disputed or refunded).
+            settle_at = int(await self.escrow.functions.settlementTime(agreement_id, milestone_id).call())
+            if settle_at == 0:
                 return 0
-            dispute_id, round_ = int(args["disputeId"]), int(args["round"])
-            added = await self._add(*jobs.phase_transition(chain_id, source, dispute_id, round_, phase, deadline))
-            if phase == "REVEAL":
-                added += await self._add(*jobs.slash_unrevealed(chain_id, source, dispute_id, round_, deadline))
+            return await self._add(*jobs.default_settlement(chain_id, source, agreement_id, milestone_id, settle_at))
+        if source in self.court_addresses and topic == DRAWN_TOPIC:
+            args = self.court.events.JurorsDrawn().process_log(log)["args"]
+            dispute_id, round_ = int(args["disputeID"]), int(args["roundIndex"])
+            commit, reveal = int(args["commitDeadline"]), int(args["revealDeadline"])
+            court = self.w3.eth.contract(address=source, abi=COURT_ABI)
+            appeal = int((await court.functions.getRound(dispute_id, round_).call())[4])
+            added = await self._add(*jobs.phase_transition(chain_id, source, dispute_id, round_, "COMMIT", commit))
+            added += await self._add(*jobs.phase_transition(chain_id, source, dispute_id, round_, "REVEAL", reveal))
+            added += await self._add(*jobs.execute_ruling(chain_id, source, dispute_id, round_, max(appeal, reveal)))
             return added
         return 0
 

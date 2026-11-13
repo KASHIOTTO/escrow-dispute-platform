@@ -91,7 +91,7 @@ jobs:
         run: npm run build
 
   e2e:
-    name: Playwright E2E (happy path)
+    name: Playwright E2E (order and dispute journeys)
     runs-on: ubuntu-24.04 # pinned: ubuntu-latest is moving to 26.04, which Playwright 1.56 cannot install browsers on
     needs: [contracts, backend, frontend]
     services:
@@ -136,7 +136,7 @@ jobs:
         working-directory: ./e2e
         run: |
           npm install
-          npx playwright install --with-deps
+          npx playwright install --with-deps chromium
       - name: Run Playwright tests
         working-directory: ./e2e
         run: npx playwright test

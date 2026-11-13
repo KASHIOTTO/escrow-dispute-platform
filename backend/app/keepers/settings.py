@@ -1,7 +1,9 @@
 """Keeper configuration (environment variables documented in .env.example)."""
 from __future__ import annotations
 from dataclasses import dataclass, field
+from app.core import config
 from app.core.config import env_float, env_int, env_list, env_str
+from app.marketplace import courts
 
 # Anvil account #9: a public dev key so `docker compose up` works out of the box. Never use it on a real network.
 ANVIL_KEEPER_KEY = "0x2a871d0798f97d79848a013d4936a73bf4cc922c825d33c1cf7073dff6d409c6"
@@ -28,10 +30,10 @@ class KeeperSettings:
     def from_env(cls, *, require_key: bool = True) -> "KeeperSettings":
         settings = cls(
             rpc_url=env_str("RPC_URL", "http://localhost:8545"),
-            escrow_address=env_str("ESCROW_CONTRACT_ADDRESS"),
+            escrow_address=config.escrow_address(),
             redis_url=env_str("REDIS_URL"),
             private_key=env_str("KEEPER_PRIVATE_KEY"),
-            court_addresses=tuple(env_list("ARBITRATOR_CONTRACT_ADDRESS")),
+            court_addresses=tuple(env_list("ARBITRATOR_CONTRACT_ADDRESS") or courts.court_addresses()),
             queue_name=env_str("KEEPER_QUEUE_NAME", "escrow-keepers"),
             grace_seconds=env_float("KEEPER_GRACE_SECONDS", 2.0),
             poll_interval=env_float("KEEPER_POLL_INTERVAL_SECONDS", 2.0),
@@ -42,8 +44,7 @@ class KeeperSettings:
             backoff_ms=env_int("KEEPER_BACKOFF_MS", 2000),
             tx_timeout=env_float("KEEPER_TX_TIMEOUT_SECONDS", 120.0),
         )
-        missing = [name for name, value in (("ESCROW_CONTRACT_ADDRESS", settings.escrow_address),
-                                            ("REDIS_URL", settings.redis_url)) if not value]
+        missing = [name for name, value in (("REDIS_URL", settings.redis_url),) if not value]
         if require_key and not settings.private_key:
             missing.append("KEEPER_PRIVATE_KEY")
         if missing:

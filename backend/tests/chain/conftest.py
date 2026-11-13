@@ -96,3 +96,20 @@ async def wait_for(predicate, timeout: float = 30.0, interval: float = 0.25, mes
         if asyncio.get_running_loop().time() > deadline:
             raise AssertionError(f"timed out after {timeout}s waiting for {message}")
         await asyncio.sleep(interval)
+
+
+JURORS = (2, 3, 4)
+FEE = 10**15
+STAKE = 500 * 10**18
+
+
+async def deploy_system(chain: Chain, *, review_period: int = 3, commit: int = 6, reveal: int = 6, appeal: int = 4):
+    """MilestoneEscrow + JuryToken + one JurorCourt with three staked jurors (accounts 2, 3, 4)."""
+    escrow = await chain.deploy("MilestoneEscrow", review_period)
+    token = await chain.deploy("JuryToken")
+    court = await chain.deploy("JurorCourt", token.address, FEE, commit, reveal, appeal)
+    for juror in JURORS:
+        await chain.send(token.functions.transfer(chain.address(juror), STAKE), 0)
+        await chain.send(token.functions.approve(court.address, STAKE), juror)
+        await chain.send(court.functions.stake(STAKE), juror)
+    return escrow, token, court

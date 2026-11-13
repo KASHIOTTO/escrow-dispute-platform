@@ -1,4 +1,4 @@
-# Backend API reference (Milestone 4)
+# Backend API reference
 
 FastAPI service, base URL `http://localhost:8000`. Interactive docs with every schema: `/docs` (Swagger UI, has an
 **Authorize** button for the JWT) and `/openapi.json`. Wei amounts are **decimal strings** (they overflow
@@ -105,6 +105,25 @@ unresolved dispute, sorted by the nearest deadline.
 `{"type": "ready"}` followed by `{"type": "chain_event", "event", "agreement_id", "milestone_id", "dispute_id",
 "tx_hash", "block_number", "block_timestamp", "data", "participants"}` for events concerning the wallet (its
 agreements, and disputes where it is a juror). The indexer publishes to Redis after each database commit.
+
+## Marketplace (Pact)
+
+Browsing is public; everything else needs the Bearer token. Full schemas: `http://localhost:8000/docs`.
+
+| Area | Endpoints |
+|---|---|
+| Sign-in | `POST /auth/login` (username or email + password, throttled), `POST /auth/password`, `GET /auth/demo-accounts` (only with `DEMO_MODE=true`) |
+| Site | `GET /config` (chain, contract and court addresses), `GET /categories`, `GET /courts` (with on-chain fees and timers), `GET /chain/status` (indexed block) |
+| Profiles | `PATCH /users/me` (username, headline, bio, skills, languages, ...), `GET /profiles/{username or wallet}` (public) |
+| Listings | `GET /services` (`q`, `category`, `subcategory`, `seller`, `max_price_wei`, `max_days`, `sort`), `GET /services/{id}`, `POST /services`, `PUT /services/{id}`, `DELETE /services/{id}`, `GET /services/mine`, `PUT/DELETE /services/{id}/favorite`, `GET /favorites` |
+| Orders | `POST /orders` (client requests a listing), `POST /orders/offers` (contractor's custom offer), `GET /orders`, `GET /orders/{id}`, `POST /orders/{id}/accept`, `/decline`, `/cancel`, `POST /orders/{id}/milestones` (propose), `POST /orders/{id}/milestones/{mid}/accept`, `/decline`, `/withdraw`, `POST /orders/{id}/revision`, `POST /orders/{id}/reviews` |
+| Messages | `GET /conversations`, `POST /conversations` (open a direct thread), `GET/POST /conversations/{id}/messages`, `POST /conversations/{id}/read` |
+| Notifications | `GET /notifications`, `POST /notifications/read`, `GET /me/summary` (badge counts), `GET /dashboard` |
+
+All paths are under `/api/v1`. Money never moves through the API: the client's wallet calls
+`MilestoneEscrow.openOrder` / `fundMilestone`, and the indexer mirrors the result into these responses
+(see [architecture.md](architecture.md)). `WS /api/v1/ws` pushes `chain_event`, `notification`, `message` and
+`order_update` messages to the wallets they concern.
 
 ## Running
 

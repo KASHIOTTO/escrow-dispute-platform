@@ -2,6 +2,43 @@
 // `as const` lets wagmi/viem infer function names, argument and return types from the ABI.
 export const milestoneEscrowAbi = [
   {
+    "type": "constructor",
+    "inputs": [
+      {
+        "name": "_reviewPeriod",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "stateMutability": "nonpayable"
+  },
+  {
+    "type": "function",
+    "name": "MAX_MILESTONES",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "RULING_OPTIONS",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
     "type": "function",
     "name": "agreementCount",
     "inputs": [],
@@ -102,17 +139,27 @@ export const milestoneEscrowAbi = [
   },
   {
     "type": "function",
-    "name": "disputeIdToAgreementId",
+    "name": "disputeOf",
     "inputs": [
       {
-        "name": "",
+        "name": "_arbitrator",
+        "type": "address",
+        "internalType": "address"
+      },
+      {
+        "name": "_disputeID",
         "type": "uint256",
         "internalType": "uint256"
       }
     ],
     "outputs": [
       {
-        "name": "",
+        "name": "agreementId",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "milestoneId",
         "type": "uint256",
         "internalType": "uint256"
       }
@@ -121,10 +168,15 @@ export const milestoneEscrowAbi = [
   },
   {
     "type": "function",
-    "name": "disputeIdToMilestoneId",
+    "name": "evidenceGroupId",
     "inputs": [
       {
-        "name": "",
+        "name": "_agreementId",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "_milestoneId",
         "type": "uint256",
         "internalType": "uint256"
       }
@@ -136,7 +188,43 @@ export const milestoneEscrowAbi = [
         "internalType": "uint256"
       }
     ],
-    "stateMutability": "view"
+    "stateMutability": "pure"
+  },
+  {
+    "type": "function",
+    "name": "executeDefaultSettlement",
+    "inputs": [
+      {
+        "name": "_agreementId",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "outputs": [],
+    "stateMutability": "nonpayable"
+  },
+  {
+    "type": "function",
+    "name": "extendDeadline",
+    "inputs": [
+      {
+        "name": "_agreementId",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "_milestoneId",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "_newDeadline",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "outputs": [],
+    "stateMutability": "nonpayable"
   },
   {
     "type": "function",
@@ -207,6 +295,103 @@ export const milestoneEscrowAbi = [
   },
   {
     "type": "function",
+    "name": "getMilestoneTiming",
+    "inputs": [
+      {
+        "name": "_agreementId",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "_milestoneId",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "deadline",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "submittedAt",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "settleAt",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "openOrder",
+    "inputs": [
+      {
+        "name": "_contractor",
+        "type": "address",
+        "internalType": "address payable"
+      },
+      {
+        "name": "_arbitrator",
+        "type": "address",
+        "internalType": "address"
+      },
+      {
+        "name": "_extraData",
+        "type": "bytes",
+        "internalType": "bytes"
+      },
+      {
+        "name": "_orderRef",
+        "type": "bytes32",
+        "internalType": "bytes32"
+      },
+      {
+        "name": "_metaEvidence",
+        "type": "string",
+        "internalType": "string"
+      },
+      {
+        "name": "_deadline",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "agreementId",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "stateMutability": "payable"
+  },
+  {
+    "type": "function",
+    "name": "pendingWithdrawals",
+    "inputs": [
+      {
+        "name": "",
+        "type": "address",
+        "internalType": "address"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
     "name": "raiseDispute",
     "inputs": [
       {
@@ -243,6 +428,19 @@ export const milestoneEscrowAbi = [
   },
   {
     "type": "function",
+    "name": "reviewPeriod",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
     "name": "rule",
     "inputs": [
       {
@@ -254,6 +452,53 @@ export const milestoneEscrowAbi = [
         "name": "_ruling",
         "type": "uint256",
         "internalType": "uint256"
+      }
+    ],
+    "outputs": [],
+    "stateMutability": "nonpayable"
+  },
+  {
+    "type": "function",
+    "name": "settlementTime",
+    "inputs": [
+      {
+        "name": "_agreementId",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "_milestoneId",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "submitEvidence",
+    "inputs": [
+      {
+        "name": "_agreementId",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "_milestoneId",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "_evidence",
+        "type": "string",
+        "internalType": "string"
       }
     ],
     "outputs": [],
@@ -279,6 +524,13 @@ export const milestoneEscrowAbi = [
         "internalType": "bytes32"
       }
     ],
+    "outputs": [],
+    "stateMutability": "nonpayable"
+  },
+  {
+    "type": "function",
+    "name": "withdrawPending",
+    "inputs": [],
     "outputs": [],
     "stateMutability": "nonpayable"
   },
@@ -315,6 +567,56 @@ export const milestoneEscrowAbi = [
   },
   {
     "type": "event",
+    "name": "AgreementReference",
+    "inputs": [
+      {
+        "name": "agreementId",
+        "type": "uint256",
+        "indexed": true,
+        "internalType": "uint256"
+      },
+      {
+        "name": "orderRef",
+        "type": "bytes32",
+        "indexed": true,
+        "internalType": "bytes32"
+      }
+    ],
+    "anonymous": false
+  },
+  {
+    "type": "event",
+    "name": "Dispute",
+    "inputs": [
+      {
+        "name": "_arbitrator",
+        "type": "address",
+        "indexed": true,
+        "internalType": "contract IArbitrator"
+      },
+      {
+        "name": "_disputeID",
+        "type": "uint256",
+        "indexed": true,
+        "internalType": "uint256"
+      },
+      {
+        "name": "_metaEvidenceID",
+        "type": "uint256",
+        "indexed": false,
+        "internalType": "uint256"
+      },
+      {
+        "name": "_evidenceGroupID",
+        "type": "uint256",
+        "indexed": false,
+        "internalType": "uint256"
+      }
+    ],
+    "anonymous": false
+  },
+  {
+    "type": "event",
     "name": "DisputeRaised",
     "inputs": [
       {
@@ -340,6 +642,56 @@ export const milestoneEscrowAbi = [
   },
   {
     "type": "event",
+    "name": "Evidence",
+    "inputs": [
+      {
+        "name": "_arbitrator",
+        "type": "address",
+        "indexed": true,
+        "internalType": "contract IArbitrator"
+      },
+      {
+        "name": "_evidenceGroupID",
+        "type": "uint256",
+        "indexed": true,
+        "internalType": "uint256"
+      },
+      {
+        "name": "_party",
+        "type": "address",
+        "indexed": true,
+        "internalType": "address"
+      },
+      {
+        "name": "_evidence",
+        "type": "string",
+        "indexed": false,
+        "internalType": "string"
+      }
+    ],
+    "anonymous": false
+  },
+  {
+    "type": "event",
+    "name": "MetaEvidence",
+    "inputs": [
+      {
+        "name": "_metaEvidenceID",
+        "type": "uint256",
+        "indexed": true,
+        "internalType": "uint256"
+      },
+      {
+        "name": "_evidence",
+        "type": "string",
+        "indexed": false,
+        "internalType": "string"
+      }
+    ],
+    "anonymous": false
+  },
+  {
+    "type": "event",
     "name": "MilestoneApproved",
     "inputs": [
       {
@@ -356,6 +708,31 @@ export const milestoneEscrowAbi = [
       },
       {
         "name": "amount",
+        "type": "uint256",
+        "indexed": false,
+        "internalType": "uint256"
+      }
+    ],
+    "anonymous": false
+  },
+  {
+    "type": "event",
+    "name": "MilestoneDeadlineExtended",
+    "inputs": [
+      {
+        "name": "agreementId",
+        "type": "uint256",
+        "indexed": true,
+        "internalType": "uint256"
+      },
+      {
+        "name": "milestoneId",
+        "type": "uint256",
+        "indexed": true,
+        "internalType": "uint256"
+      },
+      {
+        "name": "deadline",
         "type": "uint256",
         "indexed": false,
         "internalType": "uint256"
@@ -440,6 +817,50 @@ export const milestoneEscrowAbi = [
         "type": "bytes32",
         "indexed": false,
         "internalType": "bytes32"
+      }
+    ],
+    "anonymous": false
+  },
+  {
+    "type": "event",
+    "name": "PaymentDeferred",
+    "inputs": [
+      {
+        "name": "to",
+        "type": "address",
+        "indexed": true,
+        "internalType": "address"
+      },
+      {
+        "name": "amount",
+        "type": "uint256",
+        "indexed": false,
+        "internalType": "uint256"
+      }
+    ],
+    "anonymous": false
+  },
+  {
+    "type": "event",
+    "name": "Ruling",
+    "inputs": [
+      {
+        "name": "_arbitrator",
+        "type": "address",
+        "indexed": true,
+        "internalType": "contract IArbitrator"
+      },
+      {
+        "name": "_disputeID",
+        "type": "uint256",
+        "indexed": true,
+        "internalType": "uint256"
+      },
+      {
+        "name": "_ruling",
+        "type": "uint256",
+        "indexed": false,
+        "internalType": "uint256"
       }
     ],
     "anonymous": false

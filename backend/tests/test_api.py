@@ -166,10 +166,17 @@ async def test_only_the_contractor_can_submit(api, fake_pinner):
 
 
 @requires_db
-async def test_submit_requires_a_deposited_milestone(api, fake_pinner):
+async def test_submit_requires_an_open_milestone(api, fake_pinner):
+    await api.agreement(milestones=[{"index": 1, "state": "APPROVED", "cid": SAMPLE_CID}])
+    response = await api.post(SUBMIT_URL, as_=CONTRACTOR, data=FORM, files=_files())
+    assert response.status_code == 409 and "APPROVED" in response.json()["detail"]
+
+
+@requires_db
+async def test_a_delivered_milestone_accepts_a_revised_deliverable(api, fake_pinner):
     await api.agreement(milestones=[{"index": 1, "state": "SUBMITTED", "cid": SAMPLE_CID}])
     response = await api.post(SUBMIT_URL, as_=CONTRACTOR, data=FORM, files=_files())
-    assert response.status_code == 409 and "SUBMITTED" in response.json()["detail"]
+    assert response.status_code == 201
 
 
 @requires_db

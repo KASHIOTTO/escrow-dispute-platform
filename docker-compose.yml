@@ -1,3 +1,11 @@
+# Pact: the whole stack for local development and demos.
+#
+#   docker compose up --build        start everything (first start deploys the contracts and seeds demo data)
+#   docker compose down              stop; the database, the chain and uploaded files are KEPT
+#   docker compose down -v           stop and wipe everything (fresh chain, fresh database, fresh demo data)
+#
+# State lives in four named volumes that belong together: pgdata (PostgreSQL), anvilstate (the chain),
+# redisdata (keeper jobs, sessions) and ipfscache (uploaded files). Wipe them together, never one at a time.
 services:
   db:
     image: postgres:15
@@ -9,8 +17,6 @@ services:
       - "5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
-      # Runs once, on first boot of an empty volume (docker compose down -v to re-run).
-      - ./backend/app/db/schema.sql:/docker-entrypoint-initdb.d/001_schema.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-escrow_user} -d ${DB_NAME:-escrow_db}"]
       interval: 5s
@@ -19,8 +25,11 @@ services:
 
   redis:
     image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]  # delayed keeper jobs survive restarts
     ports:
       - "6379:6379"
+    volumes:
+      - redisdata:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -29,14 +38,25 @@ services:
 
   anvil:
     image: ghcr.io/foundry-rs/foundry:latest
-    # Starts Anvil, then compiles and deploys contracts/src/MilestoneEscrow.sol on every boot.
+    # Starts Anvil with persistent state; deploys MilestoneEscrow, JuryToken and the five JurorCourts on first boot.
     entrypoint: ["/bin/sh", "/contracts/script/anvil-entrypoint.sh"]
+    user: root  # the state volume is root-owned
+    stop_grace_period: 20s  # time for Anvil to write its state file
     environment:
       CONTRACTS_DIR: /contracts
       ANVIL_CHAIN_ID: 31337
-      ESCROW_CONTRACT_ADDRESS: ${ESCROW_CONTRACT_ADDRESS:-0x5FbDB2315678afecb367f032d93F642f64180aa3}
+      ANVIL_ACCOUNTS: 40
+      ANVIL_STATE_DIR: /state
+      ESCROW_CONTRACT_ADDRESS: 0x5FbDB2315678afecb367f032d93F642f64180aa3
+      # Only read when the contracts are first deployed (docker compose down -v to redeploy with new values).
+      ESCROW_REVIEW_PERIOD_SECONDS: ${ESCROW_REVIEW_PERIOD_SECONDS:-259200}
+      COURT_FEE_WEI: ${COURT_FEE_WEI:-10000000000000000}
+      COURT_COMMIT_SECONDS: ${COURT_COMMIT_SECONDS:-180}
+      COURT_REVEAL_SECONDS: ${COURT_REVEAL_SECONDS:-180}
+      COURT_APPEAL_SECONDS: ${COURT_APPEAL_SECONDS:-120}
     volumes:
       - ./contracts:/contracts:ro
+      - anvilstate:/state
     ports:
       - "8545:8545"
     healthcheck:
@@ -47,77 +67,89 @@ services:
       retries: 60
       start_period: 30s
 
+  migrate:
+    build: ./backend
+    # Applies backend/app/db/schema.sql. It is idempotent, so it runs on every start and upgrades older databases.
+    command: python -m app.db.init
+    depends_on:
+      db:
+        condition: service_healthy
+    environment: &backend-env
+      DATABASE_URL: postgresql+asyncpg://${DB_USER:-escrow_user}:${DB_PASSWORD:-escrow_pass}@db:5432/${DB_NAME:-escrow_db}
+      REDIS_URL: redis://redis:6379/0
+      RPC_URL: http://anvil:8545
+      CHAIN_ID: 31337
+      ESCROW_CONTRACT_ADDRESS: 0x5FbDB2315678afecb367f032d93F642f64180aa3
+      JURY_TOKEN_ADDRESS: 0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512
+      DEMO_MODE: ${DEMO_MODE:-true}
+      PINATA_API_KEY: ${PINATA_API_KEY:-}
+      PINATA_SECRET_API_KEY: ${PINATA_SECRET_API_KEY:-}
+      PINATA_JWT: ${PINATA_JWT:-}
+      # true = files stay in the local cache volume and get a content-derived CID without calling Pinata.
+      IPFS_MOCK: ${IPFS_MOCK:-true}
+      IPFS_CACHE_DIR: /data/ipfs-cache
+      IPFS_GATEWAY_URL: ${IPFS_GATEWAY_URL:-https://gateway.pinata.cloud}
+      MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-26214400}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
+      JWT_SECRET: ${JWT_SECRET:-}
+      JWT_TTL_SECONDS: ${JWT_TTL_SECONDS:-43200}
+      SIWE_DOMAINS: ${SIWE_DOMAINS:-localhost:5173,127.0.0.1:5173}
+      SIWE_CHAIN_IDS: ${SIWE_CHAIN_IDS:-31337,421614,42161}
+      INDEXER_POLL_INTERVAL_SECONDS: ${INDEXER_POLL_INTERVAL_SECONDS:-1}
+      # Anvil account #9 by default (public dev key). Use a dedicated, funded key on a real network.
+      KEEPER_PRIVATE_KEY: ${KEEPER_PRIVATE_KEY:-0x2a871d0798f97d79848a013d4936a73bf4cc922c825d33c1cf7073dff6d409c6}
+      KEEPER_GRACE_SECONDS: ${KEEPER_GRACE_SECONDS:-2}
+
+  seed:
+    build: ./backend
+    # Demo accounts, listings and order history (python -m app.seed). Runs once; later starts are a no-op.
+    command: ["sh", "-c", "if [ \"$$DEMO_MODE\" = \"true\" ]; then python -m app.seed; else echo 'DEMO_MODE is off: not seeding'; fi"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      anvil:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment: *backend-env
+    volumes:
+      - ipfscache:/data/ipfs-cache
+
   backend:
     build: ./backend
     command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
     ports:
       - "8000:8000"
     depends_on:
-      db:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
-    environment:
-      DATABASE_URL: postgresql+asyncpg://${DB_USER:-escrow_user}:${DB_PASSWORD:-escrow_pass}@db:5432/${DB_NAME:-escrow_db}
-      REDIS_URL: redis://redis:6379/0
-      PINATA_API_KEY: ${PINATA_API_KEY:-}
-      PINATA_SECRET_API_KEY: ${PINATA_SECRET_API_KEY:-}
-      PINATA_JWT: ${PINATA_JWT:-}
-      IPFS_MOCK: ${IPFS_MOCK:-false}
-      IPFS_CACHE_DIR: /data/ipfs-cache
-      IPFS_GATEWAY_URL: ${IPFS_GATEWAY_URL:-https://gateway.pinata.cloud}
-      MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-26214400}
-      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
-      # Sign-In with Ethereum + JWT
-      JWT_SECRET: ${JWT_SECRET:-}
-      JWT_TTL_SECONDS: ${JWT_TTL_SECONDS:-43200}
-      SIWE_DOMAINS: ${SIWE_DOMAINS:-localhost:5173,127.0.0.1:5173}
-      SIWE_CHAIN_IDS: ${SIWE_CHAIN_IDS:-31337,421614,42161}
-      COURT_NAMES: ${COURT_NAMES:-0:General Court}
+    environment: *backend-env
     volumes:
       - ./backend/app:/app/app
-      - ipfscache:/data/ipfs-cache  
+      - ipfscache:/data/ipfs-cache
 
   indexer:
     build: ./backend
+    # Mirrors contract events into PostgreSQL and writes notifications. Starts after the seed, which indexes
+    # its own transactions, so the two never process the same block at once.
     command: python -m app.indexer.worker
     restart: unless-stopped
     depends_on:
-      anvil:
-        condition: service_healthy
-      db:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-    environment:
-      RPC_URL: http://anvil:8545
-      ESCROW_CONTRACT_ADDRESS: ${ESCROW_CONTRACT_ADDRESS:-0x5FbDB2315678afecb367f032d93F642f64180aa3}
-      DATABASE_URL: postgresql+asyncpg://${DB_USER:-escrow_user}:${DB_PASSWORD:-escrow_pass}@db:5432/${DB_NAME:-escrow_db}
-      REDIS_URL: redis://redis:6379/0
-      ARBITRATOR_CONTRACT_ADDRESS: ${ARBITRATOR_CONTRACT_ADDRESS:-}
-      INDEXER_START_BLOCK: ${INDEXER_START_BLOCK:-0}
-      INDEXER_CONFIRMATIONS: ${INDEXER_CONFIRMATIONS:-0}
-      INDEXER_POLL_INTERVAL_SECONDS: ${INDEXER_POLL_INTERVAL_SECONDS:-2}
+      seed:
+        condition: service_completed_successfully
+    environment: *backend-env
 
   keeper:
     build: ./backend
-    # BullMQ keepers: the scheduler turns deadline events into delayed jobs; the worker signs the transactions.
+    # BullMQ keepers: announce court phases, execute rulings, refund or release milestones at their deadlines.
     command: python -m app.keepers --role all
     restart: unless-stopped
     depends_on:
-      anvil:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-    environment:
-      RPC_URL: http://anvil:8545
-      ESCROW_CONTRACT_ADDRESS: ${ESCROW_CONTRACT_ADDRESS:-0x5FbDB2315678afecb367f032d93F642f64180aa3}
-      ARBITRATOR_CONTRACT_ADDRESS: ${ARBITRATOR_CONTRACT_ADDRESS:-}
-      REDIS_URL: redis://redis:6379/0
-      # Anvil account #9 by default (public dev key). Use a dedicated, funded key on Arbitrum.
-      KEEPER_PRIVATE_KEY: ${KEEPER_PRIVATE_KEY:-0x2a871d0798f97d79848a013d4936a73bf4cc922c825d33c1cf7073dff6d409c6}
-      KEEPER_GRACE_SECONDS: ${KEEPER_GRACE_SECONDS:-2}
-      KEEPER_START_BLOCK: ${KEEPER_START_BLOCK:-0}
+      seed:
+        condition: service_completed_successfully
+    environment: *backend-env
 
   frontend:
     build: ./frontend
@@ -132,13 +164,10 @@ services:
     environment:
       # Read by the browser on the host machine, so these are host URLs, not compose service names.
       VITE_API_URL: ${VITE_API_URL:-http://localhost:8000}
-      VITE_CHAIN: ${VITE_CHAIN:-anvil}
       VITE_RPC_URL_ANVIL: ${VITE_RPC_URL_ANVIL:-http://localhost:8545}
-      VITE_RPC_URL_ARBITRUM_SEPOLIA: ${VITE_RPC_URL_ARBITRUM_SEPOLIA:-https://sepolia-rollup.arbitrum.io/rpc}
-      VITE_CONTRACT_ADDRESS: ${VITE_CONTRACT_ADDRESS:-0x5FbDB2315678afecb367f032d93F642f64180aa3}
-      VITE_ARBITRATOR_ADDRESS: ${VITE_ARBITRATOR_ADDRESS:-}
-      VITE_IPFS_GATEWAY_URL: ${VITE_IPFS_GATEWAY_URL:-https://gateway.pinata.cloud}
 
 volumes:
   pgdata:
+  redisdata:
+  anvilstate:
   ipfscache:

@@ -29,7 +29,7 @@ async def test_creates_applies_and_resets_a_database():
                 assert (await conn.execute(text("SELECT count(*) FROM users"))).scalar() == 0
                 tables = (await conn.execute(text(
                     "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public'"))).scalar()
-            assert tables == 9
+            assert tables == 19
         finally:
             await engine.dispose()
     finally:

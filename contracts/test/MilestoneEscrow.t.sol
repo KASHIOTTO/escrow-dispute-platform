@@ -111,7 +111,7 @@ contract MilestoneEscrowTest is Test {
     event RulingExecuted(uint256 indexed agreementId, uint256 indexed milestoneId, uint256 ruling);
 
     function setUp() public {
-        escrow = new MilestoneEscrow();
+        escrow = new MilestoneEscrow(3 days);
         arbitrator = address(new MockArbitrator(escrow));
 
         vm.deal(client, 100 ether);
@@ -291,8 +291,9 @@ contract MilestoneEscrowTest is Test {
         // check milestone's state and disputeId mappings
         (,, MilestoneEscrow.MilestoneState state,, uint256 disputeId) = escrow.getMilestone(agId, 1);
         assertEq(uint256(state), uint256(MilestoneEscrow.MilestoneState.Disputed));
-        assertEq(agId, escrow.disputeIdToAgreementId(disputeId));
-        assertEq(1, escrow.disputeIdToMilestoneId(disputeId));
+        (uint256 refAgreement, uint256 refMilestone) = escrow.disputeOf(arbitrator, disputeId);
+        assertEq(agId, refAgreement);
+        assertEq(1, refMilestone);
     }
 
     function test_RaiseDispute_Reverts() public {
@@ -312,10 +313,11 @@ contract MilestoneEscrowTest is Test {
         vm.prank(contractor);
         escrow.submitMilestone(agId, 1, mockHash);
 
-        // Check invalid client & fee
-        vm.deal(contractor, fee);
-        vm.prank(contractor);
-        vm.expectRevert("Only client can raise dispute");
+        // Check invalid caller & fee (either party may raise a dispute; strangers may not)
+        address stranger = address(0xBEEF);
+        vm.deal(stranger, fee);
+        vm.prank(stranger);
+        vm.expectRevert("Only a party can raise a dispute");
         escrow.raiseDispute{value: fee}(agId, 1);
         vm.prank(client);
         vm.expectRevert("Deposit must equal arbitration cost");
@@ -429,7 +431,7 @@ contract MilestoneEscrowTest is Test {
         escrow.submitMilestone(agId, 1, mockHash);
 
         // Check ruling does not work for random ID
-        vm.expectRevert("Invalid contract agreement");
+        vm.expectRevert("Unknown dispute for this arbitrator");
         MockArbitrator(arbitrator).decideRuling(9999999);
 
         // Dispute
@@ -439,10 +441,10 @@ contract MilestoneEscrowTest is Test {
         (,,,, uint256 disputeId) = escrow.getMilestone(agId, 1);
 
         // Check rule function must be called by correct arbitrator
-        vm.expectRevert("Only arbitrator can rule");
+        vm.expectRevert("Unknown dispute for this arbitrator");
         escrow.rule(disputeId, 1);
         MockArbitrator wrongArbitrator = new MockArbitrator(escrow);
-        vm.expectRevert("Only arbitrator can rule");
+        vm.expectRevert("Unknown dispute for this arbitrator");
         wrongArbitrator.decideRuling(disputeId);
 
         // Check invalid ruling

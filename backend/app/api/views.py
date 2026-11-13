@@ -4,6 +4,7 @@ from collections import Counter, defaultdict
 from typing import Iterable
 from app.api import schemas
 from app.core.config import env_int_map
+from app.marketplace import courts as court_registry
 from app.db.models import Agreement, ChainEvent, Dispute, Milestone, MilestoneSubmission, User
 
 ACTIVE_MILESTONE_STATES = frozenset({"DEPOSITED", "SUBMITTED"})
@@ -13,18 +14,43 @@ def ipfs_url(cid: str | None) -> str | None:
     return f"ipfs://{cid}" if cid else None
 
 
-def court_name(subcourt_id: int) -> str:
+def court_name(subcourt_id: int, arbitrator_address: str | None = None) -> str:
+    """Name of the court hearing a dispute: the registered court for the arbitrator, else the COURT_NAMES map."""
+    registered = court_registry.court_by_address(arbitrator_address)
+    if registered is not None:
+        return registered.name
     names = env_int_map("COURT_NAMES", "0:General Court")
     return names.get(subcourt_id, f"Subcourt #{subcourt_id}")
 
 
+def short_address(address: str) -> str:
+    return f"{address[:6]}…{address[-4:]}"
+
+
+def display_name(user: User) -> str:
+    return user.display_name or user.username or short_address(user.wallet_address)
+
+
 def user_public(user: User) -> schemas.UserPublic:
-    return schemas.UserPublic(wallet_address=user.wallet_address, username=user.username)
+    return schemas.UserPublic(
+        wallet_address=user.wallet_address, username=user.username, id=user.id, display_name=user.display_name,
+        name=display_name(user), avatar_cid=user.avatar_cid, headline=user.headline, country=user.country,
+        is_seller=bool(user.is_seller), created_at=user.created_at, last_seen_at=user.last_seen_at,
+    )
+
+
+def user_card(user: User) -> dict:
+    """JSON-ready public card (used inside the marketplace responses, which are plain dicts)."""
+    return user_public(user).model_dump(mode="json")
 
 
 def user_profile(user: User) -> schemas.UserProfile:
-    return schemas.UserProfile(id=user.id, wallet_address=user.wallet_address, username=user.username,
-                               email=user.email, created_at=user.created_at)
+    return schemas.UserProfile(
+        **user_public(user).model_dump(), email=user.email, bio=user.bio, website=user.website,
+        languages=list(user.languages or []), skills=list(user.skills or []), education=list(user.education or []),
+        certifications=list(user.certifications or []), has_password=bool(user.password_hash),
+        onboarded=user.onboarded_at is not None, is_demo=bool(user.is_demo),
+    )
 
 
 def timeline_event(event: ChainEvent) -> schemas.TimelineEvent:

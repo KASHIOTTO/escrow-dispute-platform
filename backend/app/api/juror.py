@@ -10,7 +10,8 @@ from web3 import Web3
 from app.api import views
 from app.api.deps import CurrentUser, DbSession
 from app.api.users import ADDRESS_PATTERN
-from app.db.models import Dispute, JurorDraw, Milestone, VotingRound
+from app.db.models import Dispute, JurorDraw, Milestone, Order, VotingRound
+from app.services.orders import dispute_phase
 
 router = APIRouter(prefix="/api/v1/juror", tags=["juror"])
 
@@ -33,6 +34,13 @@ class DrawnDispute(BaseModel):
     agreement_id: UUID
     milestone_index: int
     amount_wei: str
+    phase: str = Field(default="WAITING", description="Phase by the clock: COMMIT | REVEAL | APPEAL | EXECUTION | RESOLVED")
+    phase_ends_at: datetime | None = None
+    appeal_deadline: datetime | None = None
+    order_title: str | None = None
+    vote_choice: int | None = None
+    slashed_amount: str | None = None
+    winning_ruling: int | None = None
 
 
 class JurorDashboard(BaseModel):
@@ -59,6 +67,11 @@ async def juror_dashboard(
                  selectinload(JurorDraw.dispute).selectinload(Dispute.voting_rounds))
     )).scalars().all()
 
+    agreement_ids = {d.dispute.milestone.agreement_id for d in draws}
+    titles = {agreement_id: title for agreement_id, title in (await db.execute(
+        select(Order.agreement_id, Order.title).where(Order.agreement_id.in_(agreement_ids)))).all()} \
+        if agreement_ids else {}
+
     active: list[DrawnDispute] = []
     past: list[DrawnDispute] = []
     for draw in draws:
@@ -66,9 +79,15 @@ async def juror_dashboard(
         rnd: VotingRound | None = next((r for r in dispute.voting_rounds if r.round_index == draw.round_index), None)
         if rnd is None:
             continue  # round not indexed yet
+        phase, phase_ends_at = dispute_phase(dispute, dispute.voting_rounds)
         item = DrawnDispute(
+            phase=phase, phase_ends_at=phase_ends_at, appeal_deadline=rnd.appeal_deadline,
+            order_title=titles.get(dispute.milestone.agreement_id) or dispute.milestone.agreement.title,
+            vote_choice=draw.vote_choice if draw.revealed_at is not None else None,
+            slashed_amount=str(int(draw.slashed_amount)) if draw.slashed_amount is not None else None,
+            winning_ruling=dispute.winning_ruling,
             dispute_id=int(dispute.arbitrator_dispute_id),
-            court_name=views.court_name(dispute.subcourt_id),
+            court_name=views.court_name(dispute.subcourt_id, dispute.arbitrator_address),
             current_phase=dispute.state,
             commit_deadline=rnd.commit_deadline,
             reveal_deadline=rnd.reveal_deadline,
@@ -83,10 +102,8 @@ async def juror_dashboard(
             milestone_index=dispute.milestone.milestone_index,
             amount_wei=str(int(dispute.milestone.amount_wei)),
         )
-        is_active = (
-                    dispute.state != "RESOLVED" and 
-                    (draw.round_index == dispute.current_round or draw.round_index == dispute.current_round - 1)
-                )
+        latest_round = max(r.round_index for r in dispute.voting_rounds)
+        is_active = dispute.state != "RESOLVED" and draw.round_index == latest_round
         (active if is_active else past).append(item)
 
     def urgency(item: DrawnDispute):

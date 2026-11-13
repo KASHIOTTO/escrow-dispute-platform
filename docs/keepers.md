@@ -8,21 +8,27 @@ inspect them.
 ```
  contract events ──► scheduler ──(delayed job, fires at deadline + grace)──► Redis/BullMQ ──► worker ──► tx
  (MilestoneFunded,    app/keepers/scheduler.py                                         app/keepers/processor.py
-  PhaseChanged)
+  MilestoneSubmitted, JurorsDrawn, ...)
 ```
 
 ## Jobs
 
 | Job (`job.name`) | Scheduled from | Fires at | Worker checks before acting | Transaction |
 |---|---|---|---|---|
-| `dispute.phase_transition` | `PhaseChanged` with a timed phase (WAITING, COMMIT, REVEAL, APPEAL) | phase deadline | `currentPhase()` still equals the job's (phase, round), and the chain clock is past the deadline | `Arbitrator.executePhaseTransition(disputeId)` |
-| `dispute.slash_unrevealed` | `PhaseChanged(..., REVEAL, deadline)` | reveal deadline | dry run (`eth_call`) succeeds, i.e. someone is left to slash | `Arbitrator.slashUnrevealedJurors(disputeId)` |
-| `milestone.default_settlement` | `MilestoneFunded(..., deadline)` | milestone deadline | milestone still DEPOSITED/SUBMITTED; escrow exposes the function; dry run succeeds | `MilestoneEscrow.executeDefaultSettlement(agreementId)` |
+| `milestone.default_settlement` | `MilestoneFunded`, `MilestoneDeadlineExtended` | delivery deadline | milestone still DEPOSITED/SUBMITTED and `settlementTime()` is not later than the job's deadline (else `superseded`) | `MilestoneEscrow.executeDefaultSettlement(agreementId)`: refunds the client |
+| `milestone.default_settlement` | `MilestoneSubmitted` | `settlementTime()` = delivery + review period | same | same call: releases the payment to the contractor |
+| `dispute.phase_transition` | `JurorsDrawn` (once per round) | commit deadline, and again at the reveal deadline | dispute open, still in the job's round, dry run succeeds | `JurorCourt.executePhaseTransition(disputeId)`: announces REVEAL, then APPEAL (which also slashes jurors who did not reveal) |
+| `dispute.execute_ruling` | `JurorsDrawn` (once per round) | end of the round's appeal window | dispute open, still in the job's round (not appealed) | `JurorCourt.executeRuling(disputeId)`: final ruling, juror rewards, escrow payout |
+| `dispute.slash_unrevealed` | not scheduled (the APPEAL announcement slashes); kept for manual use | reveal deadline | dry run succeeds | `JurorCourt.slashUnrevealedJurors(disputeId)` |
+
+JurorCourt derives its phase from the clock, so nothing is ever blocked waiting for a keeper: the phase
+announcements exist for the indexer, the UI and the slashing they trigger, and anyone may call `executeRuling`
+(the dispute page has a button for it) if the keeper is down.
 
 Each job completes with a result such as `{"status": "executed", "tx_hash", "block_number", "gas_used",
-"seconds_after_deadline"}`. Other statuses: `stale` (someone else already advanced it), `already_resolved`,
-`nothing_to_slash`, `not_settleable` (the contract declined, with its revert reason), and `unsupported` (the
-contract lacks the function; nothing is sent).
+"seconds_after_deadline"}`. Other statuses: `stale` (someone else already did it, or the round was appealed),
+`superseded` (the milestone was delivered or its deadline extended: a later job owns it), `already_resolved`,
+`nothing_to_slash` and `not_settleable` (the contract declined, with its revert reason).
 
 ## Correctness and reliability
 
@@ -53,17 +59,12 @@ python -m app.keepers status             # {"waiting", "active", "delayed", "com
 docker compose logs -f keeper
 ```
 
-Configuration (`.env.example`): `RPC_URL`, `ESCROW_CONTRACT_ADDRESS`, `ARBITRATOR_CONTRACT_ADDRESS` (trusted
-courts only), `REDIS_URL`, `KEEPER_PRIVATE_KEY` (Anvil #9 locally; a dedicated funded key on Arbitrum),
-`KEEPER_QUEUE_NAME`, `KEEPER_GRACE_SECONDS`, `KEEPER_POLL_INTERVAL_SECONDS`, `KEEPER_START_BLOCK`,
-`KEEPER_CONFIRMATIONS`, `KEEPER_MAX_ATTEMPTS`, `KEEPER_BACKOFF_MS`, `KEEPER_TX_TIMEOUT_SECONDS`.
+Configuration (`.env.example`): `RPC_URL`, `ESCROW_CONTRACT_ADDRESS`, `COURT_ADDRESSES` (trusted courts; defaults
+to the five courts in `backend/app/marketplace/courts.py`), `REDIS_URL`, `KEEPER_PRIVATE_KEY` and the
+`KEEPER_*` tunables. The keeper account pays the gas: Anvil account #9 locally, a dedicated funded key elsewhere.
 
-## Dependencies on contract work
+## Tests
 
-* The court must expose the functions and events in [court-integration.md](court-integration.md). Until
-  `ARBITRATOR_CONTRACT_ADDRESS` is set, only milestone jobs are scheduled.
-* `MilestoneEscrow.executeDefaultSettlement` does not exist yet. Those jobs finish as `unsupported` (no
-  transaction) until it does; see the reference behaviour in court-integration.md.
-* `slashUnrevealedJurors(disputeId)` (spec signature) slashes the court's *current* round. If a keeper is down
-  through a whole appeal window and a new round starts, the previous round's non-revealers must be slashed by the
-  court's own logic.
+`backend/tests/chain/test_keepers.py` runs the scheduler and a BullMQ worker against Anvil and the real contracts:
+refund at the deadline, release after the review period, extended deadlines, a full dispute (announcements,
+slashing, ruling), rescans, untrusted courts and the CLI.

@@ -9,14 +9,35 @@ Role = Literal["client", "contractor", "juror"]
 
 
 class UserPublic(BaseModel):
+    """What anyone may see about an account (shown on listings, orders and chats)."""
+
     wallet_address: str
     username: str | None = None
+    id: UUID | None = None
+    display_name: str | None = None
+    name: str | None = Field(default=None, description="Best available label: display name, username or short wallet")
+    avatar_cid: str | None = None
+    headline: str | None = None
+    country: str | None = None
+    is_seller: bool = False
+    created_at: datetime | None = None
+    last_seen_at: datetime | None = None
 
 
 class UserProfile(UserPublic):
+    """The signed-in user's own profile."""
+
     id: UUID
     email: str | None = None
-    created_at: datetime | None = None
+    bio: str | None = None
+    website: str | None = None
+    languages: list[dict[str, Any]] = Field(default_factory=list)
+    skills: list[str] = Field(default_factory=list)
+    education: list[dict[str, Any]] = Field(default_factory=list)
+    certifications: list[dict[str, Any]] = Field(default_factory=list)
+    has_password: bool = False
+    onboarded: bool = False
+    is_demo: bool = False
 
 
 class TimelineEvent(BaseModel):
@@ -109,6 +130,9 @@ class EvidenceView(BaseModel):
     submitted_by: str
     submitter_role: Literal["client", "contractor", "other"]
     submitted_at: datetime | None
+    submitter: UserPublic | None = None
+    anchored_on_chain: bool = Field(default=False, description="True once the party anchored it with submitEvidence")
+    anchored_tx_hash: str | None = None
 
 
 class JurorStatus(BaseModel):
@@ -118,6 +142,7 @@ class JurorStatus(BaseModel):
     revealed: bool
     vote_choice: int | None = Field(description="Only shown once the juror has revealed")
     slashed_amount: str | None
+    user: UserPublic | None = None
 
 
 class RoundView(BaseModel):
@@ -132,10 +157,28 @@ class RoundView(BaseModel):
     jurors: list[JurorStatus]
 
 
-class DisputeDetail(DisputeSummary):
+class DisputeContext(BaseModel):
+    """What the dispute is about, for the parties' pages and for jurors reviewing the case."""
+
+    phase: str = Field(default="WAITING", description="COMMIT | REVEAL | APPEAL | EXECUTION | RESOLVED, by the clock")
+    phase_ends_at: datetime | None = None
+    court_key: str | None = None
+    order_id: UUID | None = None
+    order_number: int | None = None
+    order_title: str | None = None
+    milestone_title: str | None = None
+    raised_by: str | None = Field(default=None, description="Wallet that opened the dispute")
+    raised_by_role: str | None = None
+
+
+class DisputeDetail(DisputeSummary, DisputeContext):
     chain_id: int
     court_name: str
     viewer_role: Role
+    order_requirements: str | None = None
+    milestone_description: str | None = None
+    meta_evidence_cid: str | None = None
+    deliverables: list[Deliverable] = Field(default_factory=list)
     agreement_id: UUID
     onchain_agreement_id: int | None
     milestone_id: UUID
@@ -149,7 +192,7 @@ class DisputeDetail(DisputeSummary):
     timeline: list[TimelineEvent]
 
 
-class DisputeListItem(DisputeSummary):
+class DisputeListItem(DisputeSummary, DisputeContext):
     court_name: str
     viewer_role: Role
     agreement_id: UUID

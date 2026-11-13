@@ -13,8 +13,10 @@ router = APIRouter(prefix="/api/v1/ipfs", tags=["ipfs"])
 
 DEFAULT_GATEWAY = "https://gateway.pinata.cloud"
 # Types a browser may render inline from the API origin; everything else is served as a download.
-_INLINE_TYPES = {"application/pdf", "image/png", "image/jpeg", "image/gif", "image/webp", "text/plain",
-                 "application/json"}
+# SVG is safe here only because of the `sandbox` CSP below (scripts in it never run) and because pages embed it
+# with <img>, which does not execute scripts either.
+_INLINE_TYPES = {"application/pdf", "image/png", "image/jpeg", "image/gif", "image/webp", "image/svg+xml",
+                 "text/plain", "application/json"}
 
 
 class UploadResponse(BaseModel):

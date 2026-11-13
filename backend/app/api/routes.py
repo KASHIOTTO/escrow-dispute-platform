@@ -141,10 +141,10 @@ async def load_milestone(db: AsyncSession, agreement_id: UUID, milestone_id: UUI
     description=(
         "Send the spec's JSON body with `ipfs_attachment_cid`, or multipart form data with either a `file` (pinned "
         "to IPFS here) or `ipfs_attachment_cid`. Only the agreement's contractor may submit, and only while the "
-        "milestone is DEPOSITED. Afterwards the contractor anchors the CID on-chain with submitMilestone()."
+        "milestone is DEPOSITED (or SUBMITTED, for a revised delivery). Afterwards the contractor anchors the CID on-chain with submitMilestone()."
     ),
     responses={403: {"description": "Caller is not the contractor"}, 404: {"description": "Not indexed / unknown"},
-               409: {"description": "Milestone is not DEPOSITED"}},
+               409: {"description": "Milestone is not DEPOSITED or SUBMITTED"}},
     openapi_extra={"requestBody": {"required": True, "content": {
         "application/json": {"schema": _SUBMISSION_SCHEMA},
         "multipart/form-data": {"schema": _MULTIPART_SCHEMA},
@@ -163,9 +163,10 @@ async def submit_deliverable(
     agreement = milestone.agreement
     if agreement.contractor_id != user.id:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Only the agreement's contractor can submit deliverables")
-    if milestone.state != "DEPOSITED":
+    if milestone.state not in ("DEPOSITED", "SUBMITTED"):  # SUBMITTED: a revised delivery replaces the last one
         raise HTTPException(status.HTTP_409_CONFLICT,
-                            f"Milestone is {milestone.state}; deliverables can only be submitted while it is DEPOSITED")
+                            f"Milestone is {milestone.state}; deliverables can only be submitted while it is DEPOSITED "
+                            "or (as a revision) SUBMITTED")
 
     filename = content_type = None
     size_bytes: int | None = None

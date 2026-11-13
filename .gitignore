@@ -32,6 +32,8 @@ Thumbs.db
 .env
 .env.*
 !.env.example
+!.env.testnet.example
+.testnet-wallets.env
 
 # Local IPFS fallback cache (IPFS_CACHE_DIR)
 .ipfs-cache/

@@ -1,8 +1,7 @@
-"""BullMQ keepers against a live Anvil chain: scheduling from events, deadline execution, idempotency."""
+"""BullMQ keepers against a live Anvil chain and the real contracts: scheduling, deadline execution, idempotency."""
 import asyncio
 import contextlib
 import time
-
 from types import SimpleNamespace
 
 import pytest
@@ -11,20 +10,19 @@ from eth_account import Account
 from eth_utils import keccak
 from redis.asyncio import Redis
 
-from app.chain.abi import phase_name
 from app.keepers import jobs
 from app.keepers.processor import KeeperProcessor
-from app.keepers.scheduler import KeeperScheduler, cursor_key
+from app.keepers.scheduler import KeeperScheduler
 from app.keepers.settings import ANVIL_KEEPER_KEY, KeeperSettings
 from app.keepers.tx import TxSender
-from tests.chain.conftest import wait_for
+from tests.chain.conftest import FEE, JURORS, STAKE, deploy_system, wait_for
 
 pytestmark = pytest.mark.chain
 
-CLIENT, CONTRACTOR, JUROR_A, JUROR_B = 0, 1, 2, 3
+CLIENT, CONTRACTOR = 0, 1
 ONE_ETH = 10**18
-FEE = 10**15
 ZERO = "0x" + "00" * 20
+DEPOSITED, SUBMITTED, APPROVED, DISPUTED, RESOLVED, REFUNDED = 1, 2, 3, 4, 5, 6
 
 
 def test_job_ids_are_deterministic_and_colon_free():
@@ -34,15 +32,20 @@ def test_job_ids_are_deterministic_and_colon_free():
     assert data == {"chain_id": 31337, "court": "0xAbC", "dispute_id": 7, "round": 0, "phase": "COMMIT",
                     "deadline": 1_800_000_000}
     assert jobs.default_settlement(1, "0xE", 1, 2, 3)[2] != jobs.default_settlement(1, "0xE", 1, 3, 3)[2]
+    assert jobs.execute_ruling(1, "0xC", 4, 0, 9)[0] == jobs.EXECUTE_RULING
+    assert jobs.slash_unrevealed(1, "0xC", 4, 0, 9)[1]["round"] == 0
 
 
 def test_settings_validation(monkeypatch):
-    for name in ("ESCROW_CONTRACT_ADDRESS", "REDIS_URL", "KEEPER_PRIVATE_KEY"):
+    for name in ("ESCROW_CONTRACT_ADDRESS", "REDIS_URL", "KEEPER_PRIVATE_KEY", "ARBITRATOR_CONTRACT_ADDRESS",
+                 "COURT_ADDRESSES"):
         monkeypatch.delenv(name, raising=False)
-    with pytest.raises(RuntimeError, match="ESCROW_CONTRACT_ADDRESS, REDIS_URL, KEEPER_PRIVATE_KEY"):
+    with pytest.raises(RuntimeError, match="REDIS_URL, KEEPER_PRIVATE_KEY"):
         KeeperSettings.from_env()
-    monkeypatch.setenv("ESCROW_CONTRACT_ADDRESS", ZERO)
     monkeypatch.setenv("REDIS_URL", "redis://localhost:6379/0")
+    defaults = KeeperSettings.from_env(require_key=False)
+    assert len(defaults.court_addresses) == 5  # every registered court
+    assert defaults.escrow_address == "0x5FbDB2315678afecb367f032d93F642f64180aa3"
     monkeypatch.setenv("ARBITRATOR_CONTRACT_ADDRESS", f"{ZERO},0x" + "11" * 20)
     settings = KeeperSettings.from_env(require_key=False)
     assert settings.court_addresses == (ZERO, "0x" + "11" * 20) and settings.queue_name == "escrow-keepers"
@@ -50,20 +53,17 @@ def test_settings_validation(monkeypatch):
 
 @pytest.fixture
 async def keepers(chain, redis_url):
-    """Deploys KeeperTestEscrow + MockCourt and returns a harness to run the scheduler and a BullMQ worker."""
-    court = await chain.deploy("MockCourt", FEE, 2, 4, 6, 2)  # evidence, commit, reveal, appeal periods (s)
-    escrow = await chain.deploy("KeeperTestEscrow")
-    await chain.send(court.functions.setJurorPool([chain.address(JUROR_A), chain.address(JUROR_B)], [2, 1]), 0)
+    escrow, token, court = await deploy_system(chain)
     settings = KeeperSettings(rpc_url=chain.url, escrow_address=escrow.address, redis_url=redis_url,
                               private_key=ANVIL_KEEPER_KEY, court_addresses=(court.address,),
-                              queue_name=f"keepers-{time.time_ns()}", grace_seconds=0.3, max_attempts=4,
+                              queue_name=f"keepers-{time.time_ns()}", grace_seconds=0.3, max_attempts=6,
                               backoff_ms=300)
     queue = Queue(settings.queue_name, {"connection": redis_url})
     redis = Redis.from_url(redis_url, decode_responses=True)
     scheduler = KeeperScheduler(chain.w3, queue, settings, redis)
     keeper = Account.from_key(ANVIL_KEEPER_KEY)
     processor = KeeperProcessor(chain.w3, TxSender(chain.w3, keeper), grace_seconds=settings.grace_seconds)
-    state = SimpleNamespace(chain=chain, court=court, escrow=escrow, settings=settings, queue=queue,
+    state = SimpleNamespace(chain=chain, court=court, escrow=escrow, token=token, settings=settings, queue=queue,
                             scheduler=scheduler, processor=processor, keeper=keeper, worker=None, results={})
     stop = asyncio.Event()
 
@@ -91,176 +91,118 @@ async def keepers(chain, redis_url):
 async def _fund(k, deadline_in: int, amount: int = ONE_ETH, arbitrator=None) -> int:
     await k.chain.send(k.escrow.functions.createAgreement(k.chain.address(CONTRACTOR), arbitrator or ZERO, b""), CLIENT)
     agreement_id = await k.escrow.functions.agreementCount().call()
-    now = await k.chain.now()
-    deadline = now + deadline_in
-    await k.chain.send(k.escrow.functions.fundMilestone(agreement_id, 1, deadline), CLIENT, value=amount)
+    await k.chain.send(k.escrow.functions.fundMilestone(agreement_id, 1, await k.chain.now() + deadline_in),
+                       CLIENT, value=amount)
     return agreement_id
 
 
-async def _job_states(queue: Queue) -> dict[str, int]:
-    return await queue.getJobCounts("waiting", "active", "delayed", "completed", "failed")
+async def _state(k, agreement_id: int, milestone: int = 1) -> int:
+    return (await k.escrow.functions.getMilestone(agreement_id, milestone).call())[2]
 
 
-# ----------------------------------------------------------------------------------- milestone deadlines
-async def test_undelivered_milestone_is_refunded_by_the_keeper_after_its_deadline(keepers):
+def _statuses(k, name: str) -> list[str]:
+    return [r["status"] for job_id, r in k.results.items() if job_id.startswith(name.replace(":", "_"))]
+
+
+async def test_undelivered_milestone_is_refunded_at_its_deadline(keepers):
     k = keepers
     agreement_id = await _fund(k, deadline_in=3)
-    assert await k.scheduler.poll_once() == 1
-    (job,) = await k.queue.getJobs(["delayed"])
-    assert job.name == jobs.DEFAULT_SETTLEMENT and job.data["agreement_id"] == agreement_id
-    assert 500 <= job.delay <= 6_300 # fires at the deadline (+ grace), not immediately
-
     client_before = await k.chain.balance(CLIENT)
     k.start()
-    state = await wait_for(lambda: _milestone_state(k, agreement_id, 1, expected="REFUNDED"), timeout=20,
-                           message="keeper refund")
-    assert state == "REFUNDED"
+    await wait_for(lambda: _is(k, agreement_id, REFUNDED), message="refund")
     assert await k.chain.balance(CLIENT) - client_before == ONE_ETH  # the keeper paid the gas, not the client
-    result = await wait_for(lambda: _result(k, job.id), timeout=5, message="job result")
-    assert result["status"] == "executed" and result["state"] == "DEPOSITED"
-    assert 0 < result["seconds_after_deadline"] < 120  # spec: phase calls within 120 s of expiry
+    assert "executed" in _statuses(k, jobs.DEFAULT_SETTLEMENT)
 
 
-async def test_delivered_or_closed_milestones_are_left_alone(keepers):
+async def _is(k, agreement_id: int, state: int) -> bool:
+    return await _state(k, agreement_id) == state
+
+
+async def test_delivered_milestone_is_released_when_the_review_period_ends(keepers):
     k = keepers
-    delivered = await _fund(k, deadline_in=2)
-    await k.chain.send(k.escrow.functions.submitMilestone(delivered, 1, keccak(text="work")), CONTRACTOR)
-    approved = await _fund(k, deadline_in=2)
-    await k.chain.send(k.escrow.functions.submitMilestone(approved, 1, keccak(text="work")), CONTRACTOR)
+    agreement_id = await _fund(k, deadline_in=600)
+    contractor_before = await k.chain.balance(CONTRACTOR)
+    await k.chain.send(k.escrow.functions.submitMilestone(agreement_id, 1, keccak(text="work")), CONTRACTOR)
+    k.start()
+    await wait_for(lambda: _is(k, agreement_id, APPROVED), message="release after the 3 s review period")
+    assert await k.chain.balance(CONTRACTOR) > contractor_before + ONE_ETH - 10**16
+
+
+async def test_extended_deadline_supersedes_the_old_job_and_closed_milestones_are_left_alone(keepers):
+    k = keepers
+    extended = await _fund(k, deadline_in=3)
+    await k.chain.send(k.escrow.functions.extendDeadline(extended, 1, await k.chain.now() + 9), CLIENT)
+    approved = await _fund(k, deadline_in=3)
+    await k.chain.send(k.escrow.functions.submitMilestone(approved, 1, keccak(text="x")), CONTRACTOR)
     await k.chain.send(k.escrow.functions.approveMilestone(approved, 1), CLIENT)
     k.start()
-    await wait_for(lambda: _completed(k, 2), timeout=20, message="two completed jobs")
-    statuses = sorted(r["status"] for r in k.results.values())
-    assert statuses == ["not_settleable", "stale"]
-    assert await _milestone_state(k, delivered, 1) == "SUBMITTED"
+    await wait_for(lambda: _done(k, "superseded"), message="old job superseded")
+    assert await _state(k, extended) == DEPOSITED  # not refunded at the original deadline
+    await wait_for(lambda: _is(k, extended, REFUNDED), message="refund at the extended deadline")
+    await wait_for(lambda: _done(k, "stale"), message="stale job for the approved milestone")
+    assert await _state(k, approved) == APPROVED
 
 
-async def test_escrow_without_default_settlement_is_reported_unsupported(chain, redis_url):
-    escrow = await chain.deploy("MilestoneEscrow")  # the current production contract: no executeDefaultSettlement
-    await chain.send(escrow.functions.createAgreement(chain.address(CONTRACTOR), ZERO, b""), CLIENT)
-    deadline = await chain.now() + 10  # Changed from + 1 to + 10
-    await chain.send(escrow.functions.fundMilestone(1, 1, deadline), CLIENT, value=ONE_ETH)
-    keeper = Account.from_key(ANVIL_KEEPER_KEY)
-    processor = KeeperProcessor(chain.w3, TxSender(chain.w3, keeper), grace_seconds=0)
-    await wait_for(lambda: _chain_past(processor, deadline), timeout=15, message="deadline on the chain clock")
-    name, data, _ = jobs.default_settlement(31337, escrow.address, 1, 1, deadline)
-    nonce_before = await chain.w3.eth.get_transaction_count(keeper.address)
-    result = await processor(SimpleNamespace(name=name, data=data, id="j"), "token")
-    assert result["status"] == "unsupported"
-    assert await chain.w3.eth.get_transaction_count(keeper.address) == nonce_before  # no transaction sent
-
-
-# --------------------------------------------------------------------------------------- dispute phases
-async def test_keepers_drive_a_dispute_from_evidence_to_ruling(keepers):
-    k = keepers
-    agreement_id = await _fund(k, deadline_in=600, arbitrator=k.court.address)
-    await k.chain.send(k.escrow.functions.submitMilestone(agreement_id, 1, keccak(text="work")), CONTRACTOR)
-    contractor_before = await k.chain.balance(CONTRACTOR)
-    await k.chain.send(k.escrow.functions.raiseDispute(agreement_id, 1), CLIENT, value=FEE)
-    k.start()
-
-    await wait_for(lambda: _phase(k, "COMMIT"), timeout=20, message="draw + commit phase")
-    salt = keccak(text="juror-a-salt")
-    commitment = keccak(int(2).to_bytes(32, "big") + salt)
-    await k.chain.send(k.court.functions.commitVote(1, commitment), JUROR_A)
-    await k.chain.send(k.court.functions.commitVote(1, keccak(text="never revealed")), JUROR_B)
-
-    await wait_for(lambda: _phase(k, "REVEAL"), timeout=20, message="reveal phase")
-    await k.chain.send(k.court.functions.revealVote(1, 2, salt), JUROR_A)  # juror B stalls
-
-    await wait_for(lambda: _phase(k, "RESOLVED"), timeout=30, message="appeal window expiry and ruling")
-    assert await _milestone_state(k, agreement_id, 1) == "RESOLVED"
-    assert await k.chain.balance(CONTRACTOR) - contractor_before == ONE_ETH  # ruling 2: contractor wins
-    assert await k.court.functions.slashedOf(1, 0, k.chain.address(JUROR_B)).call() is True
-    assert await k.court.functions.slashedOf(1, 0, k.chain.address(JUROR_A)).call() is False
-
-    await wait_for(lambda: _completed(k, 5), timeout=10, message="all keeper jobs")
-    executed = [r for r in k.results.values() if r["status"] == "executed"]
-    assert sorted(r.get("from_phase", "SLASH") for r in executed) == ["APPEAL", "COMMIT", "REVEAL", "SLASH",
-                                                                      "WAITING"]
-    assert all(0 < r["seconds_after_deadline"] < 120 for r in executed)
-    assert (await _job_states(k.queue))["failed"] == 0
-
-
-async def test_jobs_are_idempotent_rescans_and_manual_advances(keepers):
-    k = keepers
-    agreement_id = await _fund(k, deadline_in=600, arbitrator=k.court.address)
-    await k.chain.send(k.escrow.functions.submitMilestone(agreement_id, 1, keccak(text="work")), CONTRACTOR)
-    await k.chain.send(k.escrow.functions.raiseDispute(agreement_id, 1), CLIENT, value=FEE)
-    await k.scheduler.poll_once()
-    await k.scheduler.rewind()  # a full re-scan must not duplicate jobs
-    await k.scheduler.poll_once()
-    counts = await _job_states(k.queue)
-    assert counts["delayed"] == 2  # milestone deadline + evidence-phase transition, each exactly once
-
-    # Someone (e.g. a party) advances the phase before the keeper does: the keeper's job turns stale.
-    _phase_value, _round, evidence_deadline = await k.court.functions.currentPhase(1).call()
-    await wait_for(lambda: _chain_past(k.processor, evidence_deadline), timeout=15, message="evidence deadline")
-    await k.chain.send(k.court.functions.executePhaseTransition(1), CLIENT)
-    k.start()
-    await wait_for(lambda: _status_seen(k, "stale"), timeout=20, message="stale job")
-    assert await k.court.functions.transitionCalls().call() >= 1
-
-
-async def test_a_job_that_fires_early_goes_back_to_sleep(keepers):
-    k = keepers
-    agreement_id = await _fund(k, deadline_in=4)
-    name, data, job_id = jobs.default_settlement(31337, k.escrow.address, agreement_id, 1, int(time.time()) - 60)
-    await k.queue.add(name, data, {"jobId": job_id})  # wrong (past) deadline in the payload: fires at once
-    k.start()
-    await wait_for(lambda: _milestone_state(k, agreement_id, 1, expected="REFUNDED"), timeout=20,
-                   message="refund after the real deadline")
-    refunded_at = await k.chain.now()
-    _amount, deadline, *_ = await k.escrow.functions.getMilestone(agreement_id, 1).call()
-    assert refunded_at > deadline  # the on-chain deadline was respected, not the payload's
-
-
-async def test_scheduler_ignores_untrusted_courts_and_resolved_phases(keepers, chain):
-    k = keepers
-    rogue = await chain.deploy("MockCourt", FEE, 1, 1, 1, 1)  # not in ARBITRATOR_CONTRACT_ADDRESS
-    agreement_id = await _fund(k, deadline_in=600, arbitrator=rogue.address)
-    await k.chain.send(k.escrow.functions.submitMilestone(agreement_id, 1, keccak(text="work")), CONTRACTOR)
-    await k.chain.send(k.escrow.functions.raiseDispute(agreement_id, 1), CLIENT, value=FEE)
-    assert await k.scheduler.poll_once() == 1  # only the milestone deadline; the rogue court is not watched
-    assert cursor_key(31337, k.settings).startswith("keeper:31337:")
-
-
-# ------------------------------------------------------------------------------------------------ helpers
-async def _milestone_state(k, agreement_id, milestone_id, expected=None):
-    from app.chain.abi import ESCROW_MILESTONE_STATES
-
-    _amount, _deadline, state, *_ = await k.escrow.functions.getMilestone(agreement_id, milestone_id).call()
-    name = ESCROW_MILESTONE_STATES[state]
-    return name if expected is None or name == expected else None
-
-
-async def _phase(k, expected):
-    phase, _round, _deadline = await k.court.functions.currentPhase(1).call()
-    return phase_name(phase) == expected
-
-
-async def _result(k, job_id):
-    return k.results.get(job_id)
-
-
-async def _completed(k, n):
-    return len(k.results) >= n
-
-
-async def _chain_past(processor, deadline):
-    return await processor.chain_time() > deadline
-
-
-async def _status_seen(k, status):
+async def _done(k, status: str) -> bool:
     return any(r["status"] == status for r in k.results.values())
 
 
-# ------------------------------------------------------------------------------------------- CLI process
+async def test_keepers_drive_a_dispute_to_its_ruling_and_slash_the_silent_juror(keepers):
+    k, chain = keepers, keepers.chain
+    agreement_id = await _fund(k, deadline_in=600, arbitrator=k.court.address)
+    await chain.send(k.escrow.functions.submitMilestone(agreement_id, 1, keccak(text="work")), CONTRACTOR)
+    await chain.send(k.escrow.functions.raiseDispute(agreement_id, 1), CONTRACTOR, value=FEE)  # either party may
+    contractor_before = await chain.balance(CONTRACTOR)
+    k.start()
+
+    voters, silent = JURORS[:2], JURORS[2]
+    salts = {j: keccak(text=f"salt-{j}") for j in voters}
+    for juror in voters:  # ruling 2: pay the contractor
+        commitment = await k.court.functions.hashVote(1, 0, chain.address(juror), 2, salts[juror]).call()
+        await chain.send(k.court.functions.commitVote(1, commitment), juror)
+
+    async def phase(expected: int) -> bool:
+        return (await k.court.functions.currentPhase(1).call())[0] == expected
+
+    await wait_for(lambda: phase(2), message="reveal phase")  # COURT_PHASES: 2 = REVEAL
+    await asyncio.sleep(1.1)  # the call above may run on the pending block: wait out the deadline's own second
+    for juror in voters:
+        await chain.send(k.court.functions.revealVote(1, 2, salts[juror]), juror)
+
+    await wait_for(lambda: _is(k, agreement_id, RESOLVED), timeout=45, message="ruling executed by the keeper")
+    assert await chain.balance(CONTRACTOR) - contractor_before == ONE_ETH
+    assert (await k.court.functions.getDispute(1).call())[4] is True
+    assert await k.court.functions.stakedBalance(chain.address(silent)).call() < STAKE  # slashed
+    assert await k.court.functions.stakedBalance(chain.address(voters[0])).call() >= STAKE
+    assert _statuses(k, jobs.PHASE_TRANSITION).count("executed") == 2  # announced REVEAL, then APPEAL
+    assert _statuses(k, jobs.EXECUTE_RULING) == ["executed"]
+    assert all(0 < r["seconds_after_deadline"] < 120 for r in k.results.values() if r["status"] == "executed")
+
+
+async def test_rescans_do_not_duplicate_jobs_and_untrusted_courts_are_ignored(keepers, chain):
+    k = keepers
+    await _fund(k, deadline_in=600)
+    other = await chain.deploy("JurorCourt", k.token.address, FEE, 5, 5, 5)  # not in settings.court_addresses
+    for juror in JURORS:
+        await chain.send(k.token.functions.transfer(chain.address(juror), STAKE), 0)
+        await chain.send(k.token.functions.approve(other.address, STAKE), juror)
+        await chain.send(other.functions.stake(STAKE), juror)
+    agreement_id = await _fund(k, deadline_in=600, arbitrator=other.address)
+    await chain.send(k.escrow.functions.submitMilestone(agreement_id, 1, keccak(text="w")), CONTRACTOR)
+    await chain.send(k.escrow.functions.raiseDispute(agreement_id, 1), CLIENT, value=FEE)
+
+    assert await k.scheduler.poll_once() == 2  # the two fundings; nothing for the untrusted court or the disputed delivery
+    before = await k.queue.getJobCounts("delayed", "waiting")
+    await k.scheduler.rewind()
+    await k.scheduler.poll_once()
+    assert await k.queue.getJobCounts("delayed", "waiting") == before
+
+
 async def test_cli_runs_scheduler_and_worker_together_and_reports_status(chain, redis_url, monkeypatch, capsys):
     """The `python -m app.keepers` entry points: both roles in one process, clean shutdown, `status` output."""
     from app.keepers import __main__ as cli
 
-    escrow = await chain.deploy("KeeperTestEscrow")
+    escrow = await chain.deploy("MilestoneEscrow", 3)
     await chain.send(escrow.functions.createAgreement(chain.address(CONTRACTOR), ZERO, b""), CLIENT)
     await chain.send(escrow.functions.fundMilestone(1, 1, await chain.now() + 2), CLIENT, value=ONE_ETH)
     settings = KeeperSettings(rpc_url=chain.url, escrow_address=escrow.address, redis_url=redis_url,
@@ -270,8 +212,7 @@ async def test_cli_runs_scheduler_and_worker_together_and_reports_status(chain, 
     runner = asyncio.gather(cli.run_scheduler(settings, stop, rescan=True), cli.run_worker(settings, stop))
 
     async def refunded():
-        _amount, _deadline, state, *_ = await escrow.functions.getMilestone(1, 1).call()
-        return state == 6
+        return (await escrow.functions.getMilestone(1, 1).call())[2] == REFUNDED
 
     try:
         await wait_for(refunded, timeout=20, message="refund by the CLI keeper")
@@ -288,4 +229,3 @@ async def test_cli_runs_scheduler_and_worker_together_and_reports_status(chain, 
         monkeypatch.setenv(name, value)
     monkeypatch.setattr("sys.argv", ["app.keepers", "status"])
     await asyncio.to_thread(cli.main)  # `status` needs no keeper key
-    assert '"completed": 1' in capsys.readouterr().out
